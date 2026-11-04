@@ -1,0 +1,111 @@
+Subject: ntdll: Report the address ranges macOS locks as reserved
+
+On Apple Silicon macOS keeps 0xfc0000000-0x7000000000 for itself in every
+process, native or under Rosetta: mach_vm_map there fails with
+KERN_NO_SPACE, MAP_FIXED with EPERM, and a Mach-O segment there gets the
+process killed at exec. Wine didn't know: VirtualQuery called the range
+free, so a program that checks before reserving went ahead and failed.
+
+gow3_pc (God of War III's PC port) reserves its PS4 range at
+0x1000000000-0xfc00000000; it places its memory around parts VirtualQuery
+reports in use, and stopped with error 487 when told the locked part was
+free. At startup ntdll now looks for regions whose maximum protection is
+none and that aren't submaps (Wine's own reservations allow everything;
+the shared libraries are submaps), and NtQueryVirtualMemory reports them
+as reserved private memory. Allocating there still fails, as before.
+
+Checked on an M1 (macOS 26.6): 0x1000000000 +0x6000000000 now reads
+MEM_RESERVE, and a placeholder at 0x7000000000 +0x8c00000000 succeeds.
+On an Intel Mac no such region exists and nothing changes.
+
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -199,6 +199,48 @@
+ #endif
+ 
+ static void *host_addr_space_limit;  /* top of the host virtual address space */
++
++#if defined(__APPLE__) && defined(_WIN64)
++/* Traxis (see patches/0022): ranges macOS keeps for itself, which no mapping
++ * can ever use (on Apple Silicon 0xfc0000000-0x7000000000, even under
++ * Rosetta). Reported as reserved, so programs that look for free space
++ * there place their memory around them instead of failing. */
++static struct { char *start, *end; } host_locked[8];
++static unsigned int host_locked_count;
++#endif
++
++#if defined(__APPLE__) && defined(_WIN64)
++/* Finds the ranges no mapping can use: max protection none, and not a
++ * submap (the shared libraries). Wine's own reservations allow everything. */
++static void find_host_locked_ranges(void)
++{
++    mach_vm_address_t addr = 0x100000000;
++
++    while (addr < (mach_vm_address_t)host_addr_space_limit && host_locked_count < ARRAY_SIZE(host_locked))
++    {
++        struct vm_region_submap_info_64 info;
++        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
++        mach_vm_size_t size = 0;
++        natural_t depth = 0;
++
++        if (mach_vm_region_recurse( mach_task_self(), &addr, &size, &depth,
++                                    (vm_region_recurse_info_t)&info, &count )) break;
++        if (!info.is_submap && info.max_protection == VM_PROT_NONE && size >= 0x10000000)
++        {
++            if (host_locked_count && host_locked[host_locked_count - 1].end == (char *)addr)
++                host_locked[host_locked_count - 1].end = (char *)addr + size;
++            else
++            {
++                host_locked[host_locked_count].start = (char *)addr;
++                host_locked[host_locked_count].end = (char *)addr + size;
++                host_locked_count++;
++            }
++            TRACE( "locked by the host: %p-%p\n", (void *)addr, (char *)addr + size );
++        }
++        addr += size;
++    }
++}
++#endif
+ 
+ static struct file_view *arm64ec_view;
+ 
+@@ -3664,6 +3706,9 @@
+ #ifdef _WIN64
+     host_addr_space_limit = get_host_addr_space_limit();
+     TRACE( "host addr space limit: %p\n", host_addr_space_limit );
++#ifdef __APPLE__
++    find_host_locked_ranges();
++#endif
+ #else
+     host_addr_space_limit = address_space_limit;
+ #endif
+@@ -5756,6 +5801,29 @@
+         *fake_reserved = TRUE;
+     }
+ #endif
++#if defined(__APPLE__) && defined(_WIN64)
++    {
++        unsigned int i;
++
++        for (i = 0; i < host_locked_count; i++)
++        {
++            if (host_locked[i].end <= base)
++            {
++                if (*region_start < host_locked[i].end) *region_start = host_locked[i].end;
++                continue;
++            }
++            if (host_locked[i].start <= base)
++            {
++                if (*region_start < host_locked[i].start) *region_start = host_locked[i].start;
++                if (host_locked[i].end < *region_end) *region_end = host_locked[i].end;
++                *fake_reserved = TRUE;
++                return NULL;
++            }
++            if (host_locked[i].start < *region_end) *region_end = host_locked[i].start;
++            break;
++        }
++    }
++#endif
+     return NULL;
+ }
+ 

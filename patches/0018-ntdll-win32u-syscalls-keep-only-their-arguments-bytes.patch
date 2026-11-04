@@ -1,0 +1,500 @@
+--- a/dlls/ntdll/unix/debug.c
++++ b/dlls/ntdll/unix/debug.c
+@@ -388,6 +388,8 @@
+  */
+ NTSTATUS WINAPI NtSetDebugFilterState( ULONG component_id, ULONG level, BOOLEAN state )
+ {
++    state = syscall_boolean( state );
++
+     FIXME( "component_id %#x, level %u, state %#x stub.\n", component_id, level, state );
+ 
+     return STATUS_SUCCESS;
+--- a/dlls/ntdll/unix/env.c
++++ b/dlls/ntdll/unix/env.c
+@@ -2264,6 +2264,8 @@
+  */
+ NTSTATUS WINAPI NtQueryDefaultLocale( BOOLEAN user, LCID *lcid )
+ {
++    user = syscall_boolean( user );
++
+     *lcid = user ? user_lcid : system_lcid;
+     return STATUS_SUCCESS;
+ }
+@@ -2274,6 +2276,8 @@
+  */
+ NTSTATUS WINAPI NtSetDefaultLocale( BOOLEAN user, LCID lcid )
+ {
++    user = syscall_boolean( user );
++
+     if (user) user_lcid = lcid;
+     else system_lcid = lcid;
+     return STATUS_SUCCESS;
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -2862,6 +2862,9 @@
+     enum server_fd_type type;
+     struct dir_data *data;
+     unsigned int status;
++
++    single_entry = syscall_boolean( single_entry );
++    restart_scan = syscall_boolean( restart_scan );
+ 
+     TRACE("(%p %p %p %p %p %p 0x%08x 0x%08x 0x%08x %s 0x%08x\n",
+           handle, event, apc_routine, apc_context, io, buffer,
+@@ -7202,6 +7205,9 @@
+     HANDLE handle;
+     BOOLEAN async;
+ 
++    dont_wait = syscall_boolean( dont_wait );
++    exclusive = syscall_boolean( exclusive );
++
+     if (apc || io_status || key)
+     {
+         FIXME("Unimplemented yet parameter\n");
+@@ -7373,6 +7379,8 @@
+     unsigned int status;
+     ULONG size = max( 4096, buffer_size );
+ 
++    subtree = syscall_boolean( subtree );
++
+     TRACE( "%p %p %p %p %p %p %u %u %d\n",
+            handle, event, apc, apc_context, iosb, buffer, buffer_size, filter, subtree );
+ 
+@@ -7878,6 +7886,9 @@
+     int fd, needs_close;
+     NTSTATUS status;
+ 
++    single_entry = syscall_boolean( single_entry );
++    restart = syscall_boolean( restart );
++
+     FIXME( "(%p,%p,%p,%d,%d,%p,%d,%p,%d) semi-stub\n",
+            handle, io, buffer, length, single_entry, list, list_len, index, restart );
+ 
+--- a/dlls/ntdll/unix/registry.c
++++ b/dlls/ntdll/unix/registry.c
+@@ -627,6 +627,9 @@
+ {
+     unsigned int ret;
+ 
++    subtree = syscall_boolean( subtree );
++    async = syscall_boolean( async );
++
+     TRACE( "(%p,%u,%p,%p,%p,%p,%p,0x%08x, 0x%08x,%p,0x%08x,0x%08x)\n",
+            key, count, attr, event, apc, apc_context, io,
+            filter, async, buffer, length, subtree );
+@@ -668,6 +671,10 @@
+                                    IO_STATUS_BLOCK *io, ULONG filter, BOOLEAN subtree,
+                                    void *buffer, ULONG length, BOOLEAN async )
+ {
++    subtree = syscall_boolean( subtree );
++
++    async = syscall_boolean( async );
++
+     return NtNotifyChangeMultipleKeys( key, 0, NULL, event, apc, apc_context,
+                                        io, filter, subtree, buffer, length, async );
+ }
+--- a/dlls/ntdll/unix/security.c
++++ b/dlls/ntdll/unix/security.c
+@@ -186,6 +186,8 @@
+  */
+ NTSTATUS WINAPI NtOpenThreadToken( HANDLE thread, DWORD access, BOOLEAN self, HANDLE *handle )
+ {
++    self = syscall_boolean( self );
++
+     return NtOpenThreadTokenEx( thread, access, self, 0, handle );
+ }
+ 
+@@ -197,6 +199,8 @@
+                                      HANDLE *handle )
+ {
+     unsigned int ret;
++
++    self = syscall_boolean( self );
+ 
+     TRACE( "(%p,0x%08x,%u,0x%08x,%p)\n", thread, access, self, attributes, handle );
+ 
+@@ -227,6 +231,8 @@
+     unsigned int status;
+     data_size_t len;
+     struct object_attributes *objattr;
++
++    effective_only = syscall_boolean( effective_only );
+ 
+     if (effective_only)
+         FIXME( "ignoring effective-only flag\n" );
+@@ -751,6 +757,8 @@
+ NTSTATUS WINAPI NtAdjustGroupsToken( HANDLE token, BOOLEAN reset, TOKEN_GROUPS *groups,
+                                      ULONG length, TOKEN_GROUPS *prev, ULONG *retlen )
+ {
++    reset = syscall_boolean( reset );
++
+     FIXME( "%p %d %p %u %p %p\n", token, reset, groups, length, prev, retlen );
+     return STATUS_NOT_IMPLEMENTED;
+ }
+@@ -764,6 +772,8 @@
+ {
+     unsigned int ret;
+ 
++    disable = syscall_boolean( disable );
++
+     TRACE( "(%p,0x%08x,%p,0x%08x,%p,%p)\n", token, disable, privs, length, prev, retlen );
+ 
+     SERVER_START_REQ( adjust_token_privileges )
+@@ -947,6 +957,8 @@
+                                             ACCESS_MASK *access_granted, NTSTATUS *access_status,
+                                             BOOLEAN *onclose )
+ {
++    creation = syscall_boolean( creation );
++
+     FIXME( "(%s, %p, %s, %p, 0x%08x, %p, %d, %p, %p, %p), stub\n",
+            debugstr_us(subsystem), handle, debugstr_us(typename), descr, access,
+            mapping, creation, access_granted, access_status, onclose );
+@@ -966,6 +978,8 @@
+                                                   ACCESS_MASK *access_granted, NTSTATUS *access_status,
+                                                   BOOLEAN *onclose )
+ {
++    creation = syscall_boolean( creation );
++
+     FIXME( "(%s, %p, %s, %s, %p, 0x%08x, %u, %x, %p, %u, %p, %d, %p, %p, %p), stub\n",
+            debugstr_us(subsystem), handle, debugstr_us(typename), debugstr_us(objectname),
+            descr, access, audit_type, flags, obj_list, list_len,
+@@ -979,6 +993,8 @@
+  */
+ NTSTATUS WINAPI NtCloseObjectAuditAlarm( UNICODE_STRING *subsystem, HANDLE handle, BOOLEAN onclose )
+ {
++    onclose = syscall_boolean( onclose );
++
+     FIXME( "%s %p %u: stub\n", debugstr_us(subsystem), handle, onclose );
+     return STATUS_NOT_IMPLEMENTED;
+ }
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -976,6 +976,8 @@
+  */
+ NTSTATUS WINAPI NtContinue( CONTEXT *context, BOOLEAN alertable )
+ {
++    alertable = syscall_boolean( alertable );
++
+     return NtContinueEx( context, ULongToPtr(alertable) );
+ }
+ 
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -1437,6 +1437,8 @@
+     unsigned int ret;
+     data_size_t len;
+     struct object_attributes *objattr;
++
++    owned = syscall_boolean( owned );
+ 
+     TRACE( "access %#x, name %s, owned %u\n", access,
+            attr ? debugstr_us(attr->ObjectName) : "(null)", owned );
+@@ -1978,6 +1980,8 @@
+     union debug_event_data data;
+     unsigned int ret;
+     BOOL wait = TRUE;
++
++    alertable = syscall_boolean( alertable );
+ 
+     for (;;)
+     {
+@@ -2081,9 +2085,14 @@
+                                         ULONG *context, ULONG *ret_size )
+ {
+     unsigned int status, i, count, total_len, pos, used_size, used_count, strpool_head;
+-    ULONG index = restart ? 0 : *context;
++    ULONG index;
+     struct directory_entry *entries;
+ 
++    single_entry = syscall_boolean( single_entry );
++    restart = syscall_boolean( restart );
++
++    index = restart ? 0 : *context;
++
+     if (!(entries = malloc( size ))) return STATUS_NO_MEMORY;
+ 
+     SERVER_START_REQ( get_directory_entries )
+@@ -2360,6 +2369,8 @@
+                             void *arg, BOOLEAN resume, ULONG period, BOOLEAN *state )
+ {
+     unsigned int ret = STATUS_SUCCESS;
++
++    resume = syscall_boolean( resume );
+ 
+     TRACE( "(%p,%p,%p,%p,%08x,0x%08x,%p)\n", handle, when, callback, arg, resume, period, state );
+ 
+@@ -2460,6 +2471,8 @@
+     UINT i, flags = SELECT_INTERRUPTIBLE;
+     unsigned int ret;
+ 
++    alertable = syscall_boolean( alertable );
++
+     if (!count || count > MAXIMUM_WAIT_OBJECTS) return STATUS_INVALID_PARAMETER_1;
+     if (type != WaitAll && type != WaitAny) FIXME( "Unsupported wait type %u\n", type );
+ 
+@@ -2500,6 +2513,8 @@
+     UINT flags = SELECT_INTERRUPTIBLE;
+     unsigned int ret;
+ 
++    alertable = syscall_boolean( alertable );
++
+     TRACE( "handle %p, alertable %u, timeout %s\n", handle, alertable, debugstr_timeout(timeout) );
+ 
+     if ((ret = inproc_wait( 1, &handle, WaitAny, alertable, timeout )) != STATUS_NOT_IMPLEMENTED)
+@@ -2527,6 +2542,8 @@
+     UINT flags = SELECT_INTERRUPTIBLE;
+     NTSTATUS ret;
+ 
++    alertable = syscall_boolean( alertable );
++
+     TRACE( "signal %p, wait %p, alertable %u, timeout %s\n", signal, wait, alertable, debugstr_timeout(timeout) );
+ 
+     if (!signal) return STATUS_INVALID_HANDLE;
+@@ -2573,6 +2590,8 @@
+ {
+     unsigned int status = STATUS_SUCCESS;
+ 
++    alertable = syscall_boolean( alertable );
++
+     /* if alertable, we need to query the server */
+     if (alertable)
+     {
+@@ -2703,6 +2722,8 @@
+ {
+     static BOOL has_request = FALSE;
+ 
++    set = syscall_boolean( set );
++
+     TRACE( "(%u,%u,%p), semi-stub!\n", res, set, current_res );
+ 
+     /* Wine has no support for anything other that 1 ms and does not keep of
+@@ -2831,6 +2852,8 @@
+     union select_op select_op;
+     UINT flags = SELECT_INTERRUPTIBLE;
+ 
++    alertable = syscall_boolean( alertable );
++
+     TRACE( "handle %p, key %p, alertable %u, timeout %s\n", handle, key, alertable, debugstr_timeout(timeout) );
+ 
+     if (!handle) handle = keyed_event;
+@@ -2852,6 +2875,8 @@
+     union select_op select_op;
+     UINT flags = SELECT_INTERRUPTIBLE;
+ 
++    alertable = syscall_boolean( alertable );
++
+     TRACE( "handle %p, key %p, alertable %u, timeout %s\n", handle, key, alertable, debugstr_timeout(timeout) );
+ 
+     if (!handle) handle = keyed_event;
+@@ -3028,6 +3053,8 @@
+     unsigned int status;
+     ULONG i = 0;
+ 
++    alertable = syscall_boolean( alertable );
++
+     TRACE( "%p %p %u %p %p %u\n", handle, info, count, written, timeout, alertable );
+ 
+     if (!count) return STATUS_INVALID_PARAMETER;
+@@ -3268,6 +3295,8 @@
+ NTSTATUS WINAPI NtAcceptConnectPort( HANDLE *handle, ULONG id, LPC_MESSAGE *msg, BOOLEAN accept,
+                                      LPC_SECTION_WRITE *write, LPC_SECTION_READ *read )
+ {
++    accept = syscall_boolean( accept );
++
+     FIXME("(%p,%u,%p,%d,%p,%p),stub!\n", handle, id, msg, accept, write, read );
+     return STATUS_NOT_IMPLEMENTED;
+ }
+@@ -3843,6 +3872,8 @@
+  */
+ NTSTATUS WINAPI NtCommitTransaction( HANDLE transaction, BOOLEAN wait )
+ {
++    wait = syscall_boolean( wait );
++
+     FIXME( "%p, %d stub.\n", transaction, wait );
+ 
+     return STATUS_SUCCESS;
+@@ -3853,6 +3884,8 @@
+  */
+ NTSTATUS WINAPI NtRollbackTransaction( HANDLE transaction, BOOLEAN wait )
+ {
++    wait = syscall_boolean( wait );
++
+     FIXME( "%p, %d stub.\n", transaction, wait );
+ 
+     return STATUS_ACCESS_VIOLATION;
+--- a/dlls/ntdll/unix/system.c
++++ b/dlls/ntdll/unix/system.c
+@@ -4688,6 +4688,8 @@
+ NTSTATUS WINAPI NtInitiatePowerAction( POWER_ACTION action, SYSTEM_POWER_STATE state,
+                                        ULONG flags, BOOLEAN async )
+ {
++    async = syscall_boolean( async );
++
+     FIXME( "(%d,%d,0x%08x,%d),stub\n", action, state, flags, async );
+     return STATUS_NOT_IMPLEMENTED;
+ }
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -1329,6 +1329,8 @@
+                                 HANDLE process, CLIENT_ID *id, CONTEXT *ctx, INITIAL_TEB *teb,
+                                 BOOLEAN suspended )
+ {
++    suspended = syscall_boolean( suspended );
++
+     FIXME( "%p %d %p %p %p %p %p %d, stub!\n",
+            handle, access, attr, process, id, ctx, teb, suspended );
+     return STATUS_NOT_IMPLEMENTED;
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -57,6 +57,35 @@
+ static const ULONG_PTR limit_2g = (ULONG_PTR)1 << 31;
+ static const ULONG_PTR limit_4g = (ULONG_PTR)((ULONGLONG)1 << 32);
+ 
++/* Traxis (patches/0018): a syscall's BOOLEAN, BYTE, WORD and WCHAR arguments
++ * arrive as Windows code left them: only their own bytes are set, the rest
++ * of the register or stack slot is whatever was there before. clang on
++ * macOS assumes the caller extended them to 32 bits and may test all 32, so
++ * a FALSE with leftovers reads as TRUE (Epic Games Launcher spun forever in
++ * GetLogicalDrives: NtQueryDirectoryObject restarted at entry 0 each call).
++ * Syscalls keep only the bytes the caller set. */
++static inline BYTE syscall_boolean( BYTE value )
++{
++#if defined(__x86_64__) || defined(__i386__)
++    unsigned int ret;
++    __asm__( "movzbl %b1,%0" : "=r" (ret) : "q" (value) );
++    return ret;
++#else
++    return value;
++#endif
++}
++
++static inline WORD syscall_word( WORD value )
++{
++#if defined(__x86_64__) || defined(__i386__)
++    unsigned int ret;
++    __asm__( "movzwl %w1,%0" : "=r" (ret) : "r" (value) );
++    return ret;
++#else
++    return value;
++#endif
++}
++
+ static inline BOOL is_machine_64bit( WORD machine )
+ {
+     return (machine == IMAGE_FILE_MACHINE_AMD64 || machine == IMAGE_FILE_MACHINE_ARM64);
+--- a/dlls/win32u/class.c
++++ b/dlls/win32u/class.c
+@@ -950,6 +950,8 @@
+  */
+ WORD WINAPI NtUserSetClassWord( HWND hwnd, INT offset, WORD newval )
+ {
++    newval = syscall_word( newval );
++
+     return set_class_long_size( hwnd, offset, newval, sizeof(WORD), TRUE );
+ }
+ 
+--- a/dlls/win32u/input.c
++++ b/dlls/win32u/input.c
+@@ -1097,6 +1097,8 @@
+ {
+     const KBDTABLES *kbd_tables;
+     SHORT ret;
++
++    chr = syscall_word( chr );
+ 
+     TRACE_(keyboard)( "chr %s, layout %p\n", debugstr_wn(&chr, 1), layout );
+ 
+--- a/dlls/win32u/palette.c
++++ b/dlls/win32u/palette.c
+@@ -511,6 +511,8 @@
+     BOOL is_primary = FALSE;
+     HPALETTE ret = 0;
+     DC *dc;
++
++    bkg = syscall_word( bkg );
+ 
+     TRACE("%p %p\n", hdc, hpal );
+ 
+@@ -626,6 +628,10 @@
+ LONG WINAPI NtGdiDoPalette( HGDIOBJ handle, WORD start, WORD count, void *entries,
+                             DWORD func, BOOL inbound )
+ {
++    start = syscall_word( start );
++
++    count = syscall_word( count );
++
+     switch (func)
+     {
+     case NtGdiAnimatePalette:
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -429,4 +429,33 @@
+     return !IsRectEmpty( dst );
+ }
+ 
++/* Traxis (patches/0018): a syscall's BOOLEAN, BYTE, WORD and WCHAR arguments
++ * arrive as Windows code left them: only their own bytes are set, the rest
++ * of the register or stack slot is whatever was there before. clang on
++ * macOS assumes the caller extended them to 32 bits and may test all 32, so
++ * a FALSE with leftovers reads as TRUE (Epic Games Launcher spun forever in
++ * GetLogicalDrives: NtQueryDirectoryObject restarted at entry 0 each call).
++ * Syscalls keep only the bytes the caller set. */
++static inline BYTE syscall_boolean( BYTE value )
++{
++#if defined(__x86_64__) || defined(__i386__)
++    unsigned int ret;
++    __asm__( "movzbl %b1,%0" : "=r" (ret) : "q" (value) );
++    return ret;
++#else
++    return value;
++#endif
++}
++
++static inline WORD syscall_word( WORD value )
++{
++#if defined(__x86_64__) || defined(__i386__)
++    unsigned int ret;
++    __asm__( "movzwl %w1,%0" : "=r" (ret) : "r" (value) );
++    return ret;
++#else
++    return value;
++#endif
++}
++
+ #endif /* __WINE_WIN32U_PRIVATE */
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -1580,11 +1580,13 @@
+  */
+ BOOL WINAPI NtUserSetWindowFNID( HWND hwnd, WORD fnid )
+ {
+-    int off = FNID_OFF(fnid);
+-    int len = FNID_LEN(fnid);
++    int off, len;
+     WND *win;
+     BOOL ret;
+ 
++    fnid = syscall_word( fnid );
++    off = FNID_OFF(fnid);
++    len = FNID_LEN(fnid);
+     TRACE( "%p %x\n", hwnd, fnid );
+ 
+     if (!(win = get_win_ptr( hwnd )))
+@@ -1629,6 +1631,8 @@
+  */
+ WORD WINAPI NtUserSetWindowWord( HWND hwnd, INT offset, WORD newval )
+ {
++    newval = syscall_word( newval );
++
+     if (offset < 0 && offset != GWLP_USERDATA)
+     {
+         RtlSetLastWin32Error( ERROR_INVALID_INDEX );
+@@ -2608,6 +2612,8 @@
+ BOOL WINAPI NtUserSetLayeredWindowAttributes( HWND hwnd, COLORREF key, BYTE alpha, DWORD flags )
+ {
+     BOOL ret;
++
++    alpha = syscall_boolean( alpha );
+ 
+     TRACE( "(%p,%s,%d,%x)\n", hwnd, debugstr_color(key), alpha, flags );
+ 

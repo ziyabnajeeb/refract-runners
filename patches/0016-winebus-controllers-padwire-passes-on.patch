@@ -1,0 +1,293 @@
+--- a/dlls/winebus.sys/bus_xbox360.c	2026-10-29 16:11:34
++++ b/dlls/winebus.sys/bus_xbox360.c	2026-10-29 16:13:39
+@@ -59,6 +59,7 @@
+ #include <IOKit/IOCFPlugIn.h>
+ #include <IOKit/usb/IOUSBLib.h>
+ #include <IOKit/pwr_mgt/IOPMLib.h>
++#include <CoreFoundation/CFSocket.h>
+ #undef ULONG
+ #undef E_INVALIDARG
+ #undef E_OUTOFMEMORY
+@@ -87,7 +88,15 @@
+ #undef PAGE_SHIFT
+ #endif /* HAVE_IOKIT_USB_IOUSBLIB_H */
+ 
++#include <errno.h>
++#include <fcntl.h>
+ #include <pthread.h>
++#include <pwd.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <sys/uio.h>
++#include <sys/un.h>
+ #include <sys/utsname.h>
+ 
+ #include "ntstatus.h"
+@@ -128,6 +137,11 @@
+      * XInput's vibration reaches them. */
+     BOOL gip;
+     UInt8 in_pipe, out_pipe, gip_seq;
++
++    /* Traxis (patches/0016): a controller padwire passes on, by its slot
++     * (0: a USB pad); started once Windows started the device. */
++    UInt8 padwire_slot;
++    BOOL padwire_started;
+ };
+ 
+ static BOOL sequoia_or_later(void);
+@@ -351,9 +365,18 @@
+     return impl->gip_seq;
+ }
+ 
++static void padwire_send(UInt8 slot, const UInt8 *data, UInt32 size);
++
+ static void gip_send(struct xbox_device *impl, const UInt8 *data, UInt32 size)
+ {
+-    IOReturn ret = (*impl->interface)->WritePipe(impl->interface, impl->out_pipe, (void *)data, size);
++    IOReturn ret;
++
++    if (impl->padwire_slot)
++    {
++        padwire_send(impl->padwire_slot, data, size);
++        return;
++    }
++    ret = (*impl->interface)->WritePipe(impl->interface, impl->out_pipe, (void *)data, size);
+     if (ret != kIOReturnSuccess) WARN("write failed, %#x\n", ret);
+ }
+ 
+@@ -460,7 +483,7 @@
+ 
+     TRACE("iface %p, duration_ms %u, rumble %u, buzz %u, left %u, right %u.\n", iface, duration_ms,
+           rumble_intensity, buzz_intensity, left_intensity, right_intensity);
+-    if (!impl->interface) return STATUS_DEVICE_NOT_READY;
++    if (!impl->interface && !impl->padwire_slot) return STATUS_DEVICE_NOT_READY;
+     gip_send(impl, packet, sizeof(packet));
+     return STATUS_SUCCESS;
+ }
+@@ -764,6 +787,216 @@
+            hid_device_end_report_descriptor(iface);
+ }
+ 
++/* Traxis (patches/0016): controllers padwire passes on, wireless ones
++ * through Microsoft's Xbox Wireless Adapter, which only padwire can run
++ * (it loads the adapter's firmware and runs its radio). padwire serves a
++ * Unix socket in its data folder; messages both ways are
++ * [type][slot][length, 16-bit little-endian][payload]:
++ *   ADD (vendor, product, 16-bit each): a controller, created once;
++ *   GIP: one of its GIP packets, input from padwire, rumble to it.
++ * A controller stays while Wine runs, also when it or padwire goes away
++ * (at rest then), so a game keeps it and picks it up again when it's back.
++ * Wine tries to connect every two seconds while padwire isn't there. */
++#define PADWIRE_ADD 1
++#define PADWIRE_GIP 2
++#define PADWIRE_SLOTS 16
++
++static int padwire_fd = -1;
++static CFSocketRef padwire_socket;
++static CFRunLoopSourceRef padwire_source;
++static UInt8 padwire_buf[4096];
++static UInt32 padwire_len;
++static struct xbox_device *padwire_pads[PADWIRE_SLOTS + 1];
++
++static void padwire_send(UInt8 slot, const UInt8 *data, UInt32 size)
++{
++    UInt8 header[4] = {PADWIRE_GIP, slot, size & 0xff, size >> 8};
++    struct iovec iov[2] = {{header, sizeof(header)}, {(void *)data, size}};
++
++    if (padwire_fd < 0) return;
++    if (writev(padwire_fd, iov, 2) != sizeof(header) + size) WARN("padwire: write failed\n");
++}
++
++/* A GIP input packet at rest (no button, sticks centred) and the Xbox
++ * button released, for a controller that went away. */
++static void padwire_rest(struct xbox_device *impl)
++{
++    static const UInt8 input[18] = {GIP_INPUT, 0x00, 0x00, 0x0e};
++    static const UInt8 guide[6] = {GIP_GUIDE, GIP_OPT_INTERNAL, 0x00, 0x02, 0x00, 0x5b};
++
++    if (!impl->padwire_started) return;
++    gip_read(&impl->unix_device, input, sizeof(input));
++    gip_read(&impl->unix_device, guide, sizeof(guide));
++}
++
++static NTSTATUS padwire_device_start(struct unix_device *iface)
++{
++    impl_from_unix_device(iface)->padwire_started = TRUE;
++    return STATUS_SUCCESS;
++}
++
++static void padwire_device_stop(struct unix_device *iface)
++{
++    struct xbox_device *impl = impl_from_unix_device(iface);
++
++    TRACE("padwire controller %u\n", impl->padwire_slot);
++    impl->padwire_started = FALSE;
++    padwire_pads[impl->padwire_slot] = NULL;
++    pthread_mutex_lock(&xbox_cs);
++    list_remove(&impl->unix_device.entry);
++    pthread_mutex_unlock(&xbox_cs);
++}
++
++static const struct hid_device_vtbl padwire_device_vtbl =
++{
++    xbox_device_destroy,
++    padwire_device_start,
++    padwire_device_stop,
++    gip_device_haptics_start,
++    gip_device_haptics_stop,
++    gip_device_physical_device_control,
++    gip_device_physical_device_set_gain,
++    gip_device_physical_effect_control,
++    gip_device_physical_effect_update,
++};
++
++static void padwire_set_string(WCHAR *dst, const char *src)
++{
++    while ((*dst++ = (unsigned char)*src++));
++}
++
++static void padwire_add(UInt8 slot, WORD vid, WORD pid)
++{
++    struct device_desc desc =
++    {
++        .vid = vid,
++        .pid = pid,
++        .input = -1,
++        .uid = 0x70ad0000 | slot,
++        .is_gamepad = TRUE,
++    };
++    char serial[16];
++    struct xbox_device *impl;
++
++    if (!slot || slot > PADWIRE_SLOTS || padwire_pads[slot]) return;
++    padwire_set_string(desc.manufacturer, "Microsoft");
++    padwire_set_string(desc.product, "Xbox Wireless Controller");
++    snprintf(serial, sizeof(serial), "padwire-%u", slot);
++    padwire_set_string(desc.serialnumber, serial);
++
++    if (!(impl = hid_device_create(&padwire_device_vtbl, sizeof(struct xbox_device)))) return;
++    if (!gip_build_report_descriptor(&impl->unix_device))
++    {
++        ERR("Can't describe padwire's controller %u\n", slot);
++        free(impl);
++        return;
++    }
++    impl->gip = TRUE;
++    impl->padwire_slot = slot;
++    padwire_pads[slot] = impl;
++    list_add_tail(&device_list, &impl->unix_device.entry);
++    TRACE("padwire controller %u: %04x:%04x\n", slot, vid, pid);
++    bus_event_queue_device_created(&event_queue, &impl->unix_device, &desc);
++}
++
++static void padwire_close(void)
++{
++    unsigned int i;
++
++    TRACE("padwire went away\n");
++    if (padwire_source)
++    {
++        CFRunLoopRemoveSource(run_loop, padwire_source, kCFRunLoopDefaultMode);
++        CFRelease(padwire_source);
++        padwire_source = NULL;
++    }
++    if (padwire_socket)
++    {
++        /* closes the descriptor too */
++        CFSocketInvalidate(padwire_socket);
++        CFRelease(padwire_socket);
++        padwire_socket = NULL;
++    }
++    padwire_fd = -1;
++    padwire_len = 0;
++    for (i = 1; i <= PADWIRE_SLOTS; i++)
++        if (padwire_pads[i]) padwire_rest(padwire_pads[i]);
++}
++
++static void padwire_read(CFSocketRef socket, CFSocketCallBackType type, CFDataRef address,
++                         const void *data, void *info)
++{
++    UInt32 used = 0;
++    ssize_t n = 1;
++
++    while (padwire_len < sizeof(padwire_buf) &&
++           (n = read(padwire_fd, padwire_buf + padwire_len, sizeof(padwire_buf) - padwire_len)) > 0)
++        padwire_len += n;
++    if (n == 0 || (n < 0 && errno != EAGAIN))
++    {
++        padwire_close();
++        return;
++    }
++
++    while (padwire_len - used >= 4)
++    {
++        const UInt8 *m = padwire_buf + used;
++        UInt32 size = m[2] | m[3] << 8;
++        UInt8 slot = m[1];
++
++        if (padwire_len - used < 4 + size) break;
++        if (m[0] == PADWIRE_ADD && size >= 4)
++            padwire_add(slot, m[4] | m[5] << 8, m[6] | m[7] << 8);
++        else if (m[0] == PADWIRE_GIP && slot && slot <= PADWIRE_SLOTS && padwire_pads[slot] &&
++                 padwire_pads[slot]->padwire_started)
++            gip_read(&padwire_pads[slot]->unix_device, m + 4, size);
++        used += 4 + size;
++    }
++    memmove(padwire_buf, padwire_buf + used, padwire_len - used);
++    padwire_len -= used;
++    /* a message larger than the buffer: not padwire's, start over */
++    if (padwire_len == sizeof(padwire_buf)) padwire_len = 0;
++}
++
++static void padwire_connect(CFRunLoopTimerRef timer, void *info)
++{
++    struct sockaddr_un addr = {.sun_family = AF_UNIX};
++    struct passwd *pw;
++    int fd, on = 1;
++
++    if (padwire_fd >= 0 || !(pw = getpwuid(getuid()))) return;
++    snprintf(addr.sun_path, sizeof(addr.sun_path),
++             "%s/Library/Application Support/dev.padwire.app/pads.sock", pw->pw_dir);
++    if ((fd = socket(AF_UNIX, SOCK_STREAM, 0)) < 0) return;
++    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0)
++    {
++        close(fd);
++        return;
++    }
++    /* padwire quitting mustn't end the game */
++    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
++    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
++    if (!(padwire_socket = CFSocketCreateWithNative(NULL, fd, kCFSocketReadCallBack,
++                                                     padwire_read, NULL)))
++    {
++        close(fd);
++        return;
++    }
++    padwire_fd = fd;
++    padwire_source = CFSocketCreateRunLoopSource(NULL, padwire_socket, 0);
++    CFRunLoopAddSource(run_loop, padwire_source, kCFRunLoopDefaultMode);
++    TRACE("connected to padwire\n");
++}
++
++static void padwire_init(void)
++{
++    CFRunLoopTimerRef timer = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent(), 2.0, 0, 0,
++                                                   padwire_connect, NULL);
++
++    CFRunLoopAddTimer(run_loop, timer, kCFRunLoopDefaultMode);
++    CFRelease(timer);
++}
++
+ static void process_IOService_Device(io_object_t object)
+ {
+     struct device_desc desc =
+@@ -933,6 +1166,8 @@
+         IOObjectRelease(object);
+     }
+ 
++    padwire_init();
++
+     return STATUS_SUCCESS;
+ }
+ 

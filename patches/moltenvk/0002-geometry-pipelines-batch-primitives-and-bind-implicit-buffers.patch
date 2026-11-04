@@ -1,0 +1,229 @@
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+@@ -90,8 +90,25 @@
+ 	int32_t indexSize;
+ 	uint64_t indexBuffer;
+ 	uint8_t topoStrip;
++	// Traxis (patches/moltenvk/0002): primitives drawn (an object threadgroup
++	// has several), and where vertices and instances start.
++	uint32_t primitiveCount;
++	int32_t baseVertex;
++	uint32_t baseInstance;
+ };
+ 
++// Dispatches a geometry pipeline's draw of `primitiveCount` primitives, many
++// per object threadgroup (MVKGraphicsPipeline::getGeometryBatch).
++static void mvkDrawGeometry(MVKCommandEncoder* cmdEncoder, MVKGraphicsPipeline* pipeline, DrawInfo& drawInfo, uint32_t primitiveCount, uint32_t instanceCount) {
++	if (!primitiveCount || !instanceCount) { return; }
++	uint32_t batch = pipeline->getGeometryBatch();
++	drawInfo.primitiveCount = primitiveCount;
++	[cmdEncoder->_mtlRenderEncoder setObjectBytes: &drawInfo length: sizeof(drawInfo) atIndex: pipeline->getDrawInfoBufferIndex()];
++	[cmdEncoder->_mtlRenderEncoder drawMeshThreadgroups: MTLSizeMake((primitiveCount + batch - 1) / batch, instanceCount, 1)
++							threadsPerObjectThreadgroup: MTLSizeMake(batch, 1, 1)
++							  threadsPerMeshThreadgroup: MTLSizeMake(1, 1, 1)];
++}
++
+ #pragma mark -
+ #pragma mark MVKCmdDraw
+ 
+@@ -306,8 +323,8 @@
+ #if MVK_XCODE_14
+                 } else if (pipeline->isGeometryPipeline()) {
+ 					DrawInfo drawInfo = {};
+-
+-					[cmdEncoder->_mtlRenderEncoder setObjectBytes: &drawInfo length: sizeof(drawInfo) atIndex: pipeline->getDrawInfoBufferIndex()];
++					drawInfo.baseVertex = (int32_t)_firstVertex;
++					drawInfo.baseInstance = _firstInstance;
+ 
+ 					auto primitiveType = cmdEncoder->_renderingState.getPrimitiveType();
+ 					int threadCount = 0;
+@@ -327,12 +344,7 @@
+ 						reportMessage(MVK_CONFIG_LOG_LEVEL_ERROR, "Unsupported primitive type: %lu", primitiveType);
+ 					}
+ 
+-					if (_firstVertex) reportMessage(MVK_CONFIG_LOG_LEVEL_ERROR, "First vertex not supported yet.");
+-					if (_firstInstance) reportMessage(MVK_CONFIG_LOG_LEVEL_ERROR, "First instance not supported yet.");
+-
+-					[cmdEncoder->_mtlRenderEncoder drawMeshThreadgroups: MTLSizeMake(threadCount, _instanceCount, 1)
+-											threadsPerObjectThreadgroup: MTLSizeMake(1, 1, 1)
+-											  threadsPerMeshThreadgroup: MTLSizeMake(1, 1, 1)];
++					mvkDrawGeometry(cmdEncoder, pipeline, drawInfo, threadCount > 0 ? threadCount : 0, _instanceCount);
+ #endif
+                 } else {
+                     MVKRenderSubpass* subpass = cmdEncoder->getSubpass();
+@@ -575,9 +587,10 @@
+ 					drawInfo.indexed = true;
+ 					drawInfo.indexSize = (int)idxSize;
+ 					drawInfo.indexBuffer = ibb.mtlBuffer.gpuAddress + idxBuffOffset;
++					drawInfo.baseVertex = _vertexOffset;
++					drawInfo.baseInstance = _firstInstance;
+ 
+ 					[cmdEncoder->_mtlRenderEncoder useResource: ibb.mtlBuffer usage: MTLResourceUsageRead stages: MTLRenderStageObject];
+-					[cmdEncoder->_mtlRenderEncoder setObjectBytes: &drawInfo length: sizeof(drawInfo) atIndex: pipeline->getDrawInfoBufferIndex()];
+ 
+ 					auto primitiveType = cmdEncoder->_renderingState.getPrimitiveType();
+ 					int threadCount = 0;
+@@ -596,13 +609,8 @@
+ 					} else {
+ 						reportMessage(MVK_CONFIG_LOG_LEVEL_ERROR, "Unsupported primitive type %lu.", primitiveType);
+ 					}
+-
+-					if (_vertexOffset) reportMessage(MVK_CONFIG_LOG_LEVEL_ERROR, "Vertex offset not supported yet.");
+-					if (_firstInstance) reportMessage(MVK_CONFIG_LOG_LEVEL_ERROR, "First instance not supported yet.");
+ 
+-					[cmdEncoder->_mtlRenderEncoder drawMeshThreadgroups:MTLSizeMake(threadCount, _instanceCount, 1)
+-											threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
+-											  threadsPerMeshThreadgroup:MTLSizeMake(1, 1, 1)];
++					mvkDrawGeometry(cmdEncoder, pipeline, drawInfo, threadCount > 0 ? threadCount : 0, _instanceCount);
+ #endif
+                 } else {
+                     MVKRenderSubpass* subpass = cmdEncoder->getSubpass();
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.h
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.h
+@@ -565,6 +565,9 @@
+ 	                             bool needFragmentTextureOffsetBuffer);
+ 
+     /** Sets the current view range buffer state. */
++	/** Traxis (patches/moltenvk/0002): which implicit buffers a geometry pipeline's mesh function reads. */
++	void bindGeometryImplicitBuffers(bool needSwizzleBuffer, bool needSizeBuffer, bool needDynamicOffsetBuffer, bool needTextureOffsetBuffer);
++
+     void bindViewRangeBuffer(const MVKShaderImplicitRezBinding& binding,
+                              bool needVertexViewBuffer,
+                              bool needFragmentViewBuffer);
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
+@@ -876,6 +876,17 @@
+ 	_shaderStageResourceBindings[kMVKShaderStageFragment].textureOffsetBufferBinding.isDirty = needFragmentTextureOffsetBuffer;
+ }
+ 
++void MVKGraphicsResourcesCommandEncoderState::bindGeometryImplicitBuffers(bool needSwizzleBuffer,
++																		  bool needSizeBuffer,
++																		  bool needDynamicOffsetBuffer,
++																		  bool needTextureOffsetBuffer) {
++	auto& geometry = _shaderStageResourceBindings[kMVKShaderStageGeometry];
++	geometry.swizzleBufferBinding.isDirty = needSwizzleBuffer;
++	geometry.bufferSizeBufferBinding.isDirty = needSizeBuffer;
++	geometry.dynamicOffsetBufferBinding.isDirty = needDynamicOffsetBuffer;
++	geometry.textureOffsetBufferBinding.isDirty = needTextureOffsetBuffer;
++}
++
+ void MVKGraphicsResourcesCommandEncoderState::bindViewRangeBuffer(const MVKShaderImplicitRezBinding& binding,
+ 																  bool needVertexViewBuffer,
+ 																  bool needFragmentViewBuffer) {
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
+@@ -290,6 +290,9 @@
+ 
+     /** Returns whether this pipeline has geometry shaders. */
+     bool isGeometryPipeline() { return _isGeometryPipeline; }
++
++	/** Primitives per object threadgroup of a geometry pipeline (SPIRV-Cross's mesh_object_batch). */
++	uint32_t getGeometryBatch() { return _geometryBatch; }
+ 
+     /** Returns the number of output tessellation patch control points. */
+     uint32_t getOutputControlPointCount() { return _outputControlPointCount; }
+@@ -450,6 +453,11 @@
+ 	bool _needsVertexSwizzleBuffer = false;
+ 	bool _needsVertexBufferSizeBuffer = false;
+ 	bool _needsVertexDynamicOffsetBuffer = false;
++	// Traxis (patches/moltenvk/0002): a geometry pipeline's mesh function's implicit buffers.
++	bool _needsGeometrySwizzleBuffer = false;
++	bool _needsGeometryBufferSizeBuffer = false;
++	bool _needsGeometryDynamicOffsetBuffer = false;
++	bool _needsGeometryTextureOffsetBuffer = false;
+ 	bool _needsVertexTextureOffsetBuffer = false;
+ 	bool _needsVertexViewRangeBuffer = false;
+ 	bool _needsVertexOutputBuffer = false;
+@@ -475,6 +483,7 @@
+ 	bool _sampleLocationsEnable = false;
+ 	bool _isTessellationPipeline = false;
+     bool _isGeometryPipeline = false;
++    uint32_t _geometryBatch = 1;
+ 	bool _inputAttachmentIsDSAttachment = false;
+ };
+ 
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -346,6 +346,7 @@
+ 	cmdEncoder->_graphicsResourcesState.bindDynamicOffsetBuffer(_dynamicOffsetBufferIndex, _needsVertexDynamicOffsetBuffer, _needsTessCtlDynamicOffsetBuffer, _needsTessEvalDynamicOffsetBuffer, _needsFragmentDynamicOffsetBuffer);
+ 	cmdEncoder->_graphicsResourcesState.bindTextureOffsetBuffer(_textureOffsetBufferIndex, _needsVertexTextureOffsetBuffer, _needsTessCtlTextureOffsetBuffer, _needsTessEvalTextureOffsetBuffer, _needsFragmentTextureOffsetBuffer);
+     cmdEncoder->_graphicsResourcesState.bindViewRangeBuffer(_viewRangeBufferIndex, _needsVertexViewRangeBuffer, _needsFragmentViewRangeBuffer);
++	cmdEncoder->_graphicsResourcesState.bindGeometryImplicitBuffers(_needsGeometrySwizzleBuffer, _needsGeometryBufferSizeBuffer, _needsGeometryDynamicOffsetBuffer, _needsGeometryTextureOffsetBuffer);
+ }
+ 
+ static const char vtxCompilerType[] = "Vertex stage pipeline for tessellation";
+@@ -908,9 +909,6 @@
+ 	MTLMeshRenderPipelineDescriptor* plDesc = [MTLMeshRenderPipelineDescriptor new];    // retained
+ 
+     plDesc.rasterSampleCount = mvkSampleCountFromVkSampleCountFlagBits(pCreateInfo->pMultisampleState->rasterizationSamples);
+-
+-    if (!addVertexShaderToPipeline(plDesc, pCreateInfo, shaderConfig, pVertexSS, pVertexFB))
+-        return nullptr;
+ 
+     std::string errorLog;
+     SPIRVShaderOutputs vertexOutputs, geometryOutputs;
+@@ -918,9 +916,25 @@
+         reportError(VK_ERROR_INITIALIZATION_FAILED, "Failed to get vertex outputs: %s", errorLog.c_str());
+         return nullptr;
+     }
++
++	// Traxis (patches/moltenvk/0002): many primitives per object threadgroup,
++	// as many as their vertices fit in the payload (16 KB in Metal), at most
++	// 32. Each vertex output takes up to 16 bytes there; one more for slack.
++	auto mtlPrimitiveType = mvkMTLPrimitiveTypeFromVkPrimitiveTopology(_vkPrimitiveTopology);
++	uint32_t vertsPerPrim = mtlPrimitiveType == MTLPrimitiveTypePoint ? 1 : mtlPrimitiveType == MTLPrimitiveTypeLine || mtlPrimitiveType == MTLPrimitiveTypeLineStrip ? 2 : 3;
++	uint32_t primBytes = vertsPerPrim * 16 * uint32_t(vertexOutputs.size() + 1) + 4;
++	_geometryBatch = 32;
++	while (_geometryBatch > 1 && _geometryBatch * primBytes > 16384 - 64) { _geometryBatch /= 2; }
++	shaderConfig.options.mslOptions.mesh_object_batch = _geometryBatch;
++	plDesc.maxTotalThreadsPerObjectThreadgroup = _geometryBatch;
++	plDesc.maxTotalThreadsPerMeshThreadgroup = 1;
++
++    if (!addVertexShaderToPipeline(plDesc, pCreateInfo, shaderConfig, pVertexSS, pVertexFB))
++        return nullptr;
+ 
+     if (!addGeometryShaderToPipeline(plDesc, pCreateInfo, shaderConfig, pGeometrySS, pGeometryFB, vertexOutputs))
+         return nullptr;
++	shaderConfig.options.mslOptions.mesh_object_batch = 1;
+ 
+ 	if (!getShaderOutputs(((MVKShaderModule*)pGeometrySS->module)->getSPIRV(), spv::ExecutionModelGeometry, pGeometrySS->pName, geometryOutputs, errorLog)) {
+ 		reportError(VK_ERROR_INITIALIZATION_FAILED, "Failed to get vertex outputs: %s", errorLog.c_str());
+@@ -1369,6 +1383,16 @@
+ 
+     MVKMTLFunction vertexFunc = getMTLFunction(shaderConfig, pVertexSS, pVertexFB, "Vertex");
+ 
++	// Traxis (patches/moltenvk/0002): the object function's implicit buffers,
++	// as for a vertex function; unrecorded, they were never bound, and
++	// constant buffers (whose dynamic offsets they read) read garbage.
++	auto& funcRslts = vertexFunc.shaderConversionResults;
++	_needsVertexSwizzleBuffer = funcRslts.needsSwizzleBuffer;
++	_needsVertexBufferSizeBuffer = funcRslts.needsBufferSizeBuffer;
++	_needsVertexDynamicOffsetBuffer = funcRslts.needsDynamicOffsetBuffer;
++	_needsVertexTextureOffsetBuffer = funcRslts.needsTextureOffsetBuffer;
++	_needsVertexViewRangeBuffer = funcRslts.needsViewRangeBuffer;
++
+ 	populateDescriptorSetBindingUse(vertexFunc, pCreateInfo, shaderConfig, kMVKShaderStageVertex);
+ 
+     plDesc.objectFunction = vertexFunc.getMTLFunction();
+@@ -1389,7 +1413,7 @@
+     shaderConfig.options.mslOptions.shader_output_buffer_index = _outputBufferIndex.stages[kMVKShaderStageGeometry];
+     shaderConfig.options.mslOptions.buffer_size_buffer_index = _bufferSizeBufferIndex.stages[kMVKShaderStageGeometry];
+     shaderConfig.options.mslOptions.dynamic_offsets_buffer_index = _dynamicOffsetBufferIndex.stages[kMVKShaderStageGeometry];
+-    shaderConfig.options.mslOptions.texture_offset_buffer_index = _dynamicOffsetBufferIndex.stages[kMVKShaderStageGeometry];
++    shaderConfig.options.mslOptions.texture_offset_buffer_index = _textureOffsetBufferIndex.stages[kMVKShaderStageGeometry];
+     shaderConfig.options.mslOptions.view_mask_buffer_index = _viewRangeBufferIndex.stages[kMVKShaderStageGeometry];
+     shaderConfig.options.mslOptions.capture_output_to_buffer = false;
+     shaderConfig.options.mslOptions.disable_rasterization = !_isRasterizing;
+@@ -1411,6 +1435,12 @@
+ 
+     MVKMTLFunction geometryFunc = getMTLFunction(shaderConfig, pGeometrySS, pGeometryFB, "Geometry");
+ 
++	auto& funcRslts = geometryFunc.shaderConversionResults;
++	_needsGeometrySwizzleBuffer = funcRslts.needsSwizzleBuffer;
++	_needsGeometryBufferSizeBuffer = funcRslts.needsBufferSizeBuffer;
++	_needsGeometryDynamicOffsetBuffer = funcRslts.needsDynamicOffsetBuffer;
++	_needsGeometryTextureOffsetBuffer = funcRslts.needsTextureOffsetBuffer;
++
+ 	populateDescriptorSetBindingUse(geometryFunc, pCreateInfo, shaderConfig, kMVKShaderStageGeometry);
+ 
+     plDesc.meshFunction = geometryFunc.getMTLFunction();

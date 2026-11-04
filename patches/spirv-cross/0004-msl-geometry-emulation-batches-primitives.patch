@@ -1,0 +1,160 @@
+--- a/spirv_msl.hpp
++++ b/spirv_msl.hpp
+@@ -543,6 +543,15 @@
+ 			Triangles, TriangleStrip, Lines, LineStrip, Points
+ 		} input_primitive_type;
+ 
++		// With for_mesh_pipeline: primitives per object threadgroup. Each of
++		// its threads runs the vertex function for one primitive, and the
++		// threadgroup starts a mesh threadgroup for each, rather than one
++		// object threadgroup per primitive (the GPU then runs them one by
++		// one). The draw dispatches threadsPerObjectThreadgroup of this many
++		// and passes the primitive count in DrawInfo; the payload must stay
++		// within Metal's 16 KB.
++		uint32_t mesh_object_batch = 1;
++
+ 		// If set, manual fixups of gradient vectors for cube texture lookups will be performed.
+ 		// All released Apple Silicon GPUs to date behave incorrectly when sampling a cube texture
+ 		// with explicit gradients. They will ignore one of the three partial derivatives based
+--- a/spirv_msl.cpp
++++ b/spirv_msl.cpp
+@@ -1742,7 +1742,10 @@
+ 		// Emit the payload struct
+ 		statement("struct Payload");
+ 		begin_scope();
+-		statement(join(type_to_glsl(out_var_type), " vertices[", std::to_string(vertex_count_in_primitive(msl_options.input_primitive_type)), "];"));
++		// A primitive's vertices for each thread, and whether it's drawn.
++		uint32_t batch = std::max(msl_options.mesh_object_batch, 1u);
++		statement(join(type_to_glsl(out_var_type), " vertices[", std::to_string(vertex_count_in_primitive(msl_options.input_primitive_type) * batch), "];"));
++		statement("uint valid[", batch, "];");
+ 		end_scope(";");
+ 
+ 		// Emit struct with info about the draw call.
+@@ -1753,6 +1756,9 @@
+ 		statement("int32_t indexSize;");
+ 		statement("int64_t indexBuffer;");
+ 		statement("uint8_t topoStrip;");
++		statement("uint32_t primitiveCount;");
++		statement("int32_t baseVertex;");
++		statement("uint32_t baseInstance;");
+ 
+ 		end_scope(";");
+ 
+@@ -1786,7 +1792,9 @@
+ 		msl_options.for_mesh_pipeline = true;
+ 
+ 
+-		statement("uint3 positionInGrid [[thread_position_in_grid]])");
++		// A thread per primitive: its position in the grid is the primitive's.
++		statement("uint3 positionInGrid [[thread_position_in_grid]], uint lid [[thread_index_in_threadgroup]],");
++		statement("uint3 groupInGrid [[threadgroup_position_in_grid]])");
+ 
+ 		begin_scope();
+ 
+@@ -1822,9 +1830,12 @@
+ 			SPIRV_CROSS_THROW("Input primitive type not supported");
+ 		}
+ 
+-		statement("int instanceIndex = positionInGrid.y;");
++		statement("int instanceIndex = positionInGrid.y + drawInfo->baseInstance;");
++		// The last threadgroup's spare threads, and primitives cut by a
++		// restart index, start a mesh threadgroup that draws nothing.
++		statement("bool valid = positionInGrid.x < drawInfo->primitiveCount;");
+ 
+-		statement("for (int i = 0; i < vertexCount; ++i)");
++		statement("for (int i = 0; valid && i < vertexCount; ++i)");
+ 		begin_scope();
+ 		statement("uint vertexIndex;");
+ 
+@@ -1835,22 +1846,26 @@
+ 		if (drawInfo->indexSize == 1) {
+ 			vertexIndex = ((constant uchar *)drawInfo->indexBuffer)[startingIndex + i];
+ 			if (vertexIndex == 0xff) {
+-				return;
++				valid = false;
++				break;
+ 			}
+ 		} else if (drawInfo->indexSize == 2) {
+ 			vertexIndex = ((constant ushort *)drawInfo->indexBuffer)[startingIndex + i];
+ 			if (vertexIndex == 0xffff) {
+-				return;
++				valid = false;
++				break;
+ 			}
+ 		} else {
+ 			vertexIndex = ((constant uint *)drawInfo->indexBuffer)[startingIndex + i];
+ 			if (vertexIndex == 0xffffffff) {
+-				return;
++				valid = false;
++				break;
+ 			}
+ 		})END");
+ 
+ 		end_scope();
+-		statement("else vertexIndex = startingIndex + i;");
++		statement("if (drawInfo->indexed) vertexIndex += drawInfo->baseVertex;");
++		statement("else vertexIndex = drawInfo->baseVertex + startingIndex + i;");
+ 
+ 		if (stage_in_var_id)
+ 		{
+@@ -1914,7 +1929,7 @@
+ 			statement(to_name(var.self), " = ", load_string, get_normalization_string(variable.format, variable.normalized), ";");
+ 		});
+ 
+-		statement("payload.vertices[i] = ", execution.name, "(");
++		statement("payload.vertices[lid * vertexCount + i] = ", execution.name, "(");
+ 		bool need_comma = false;
+ 		if (stage_in_var_id)
+ 		{
+@@ -1959,7 +1974,7 @@
+ 					break;
+ 				}
+ 				case BuiltInBaseInstance: {
+-					statement(need_comma ? ", " : "", "0");
++					statement(need_comma ? ", " : "", "drawInfo->baseInstance");
+ 					need_comma = true;
+ 					break;
+ 				}
+@@ -1980,7 +1995,12 @@
+ 
+ 		end_scope();
+ 
+-		statement("meshGridProperties.set_threadgroups_per_grid(uint3(1, 1, 1));");
++		statement("payload.valid[lid] = valid;");
++		// Every thread's primitive is in the payload before thread 0
++		// starts the mesh grid.
++		statement("threadgroup_barrier(mem_flags::mem_object_data);");
++		statement("if (lid == 0)");
++		statement("    meshGridProperties.set_threadgroups_per_grid(uint3(min(", batch, "u, drawInfo->primitiveCount - groupInGrid.x * ", batch, "u), 1, 1));");
+ 
+ 		end_scope();
+ 	}
+@@ -2042,7 +2062,11 @@
+ 
+ 		int vertex_count = get_primitive_vertex_count();
+ 
+-		end_scope_decl(join("vertices[", std::to_string(vertex_count), "]"));
++		// As the object function lays it out: each primitive's vertices,
++		// then whether each is drawn.
++		uint32_t batch = std::max(msl_options.mesh_object_batch, 1u);
++		end_scope_decl(join("vertices[", std::to_string(vertex_count * batch), "]"));
++		statement("uint valid[", batch, "];");
+ 		end_scope(";");
+ 
+ 		// Mesh entry point.
+@@ -2072,11 +2096,14 @@
+ 		string in_name = to_name(stage_in_var_id);
+ 		statement(type_to_glsl(ib_type), " ", in_name, " = {};");
+ 
++		// This mesh threadgroup's primitive is the object threadgroup's tid-th.
++		statement("if (!payload.valid[tid])");
++		statement("    return;");
+ 		statement("const unsigned long vertexCount = ", vertex_count,";");
+ 		statement("for (unsigned long i = 0; i < vertexCount; ++i)");
+ 		begin_scope();
+ 
+-		statement("auto v = payload.vertices[i];");
++		statement("auto v = payload.vertices[tid * vertexCount + i];");
+ 
+ 		// Each input of this shader, from the vertex output it corresponds to.
+ 		for (uint32_t m = 0; m < uint32_t(ib_type.member_types.size()); m++)

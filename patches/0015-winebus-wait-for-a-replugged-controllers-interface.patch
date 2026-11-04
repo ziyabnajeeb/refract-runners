@@ -1,0 +1,39 @@
+--- a/dlls/winebus.sys/bus_xbox360.c	2026-10-28 23:06:00
++++ b/dlls/winebus.sys/bus_xbox360.c	2026-10-28 23:06:00
+@@ -26,6 +26,7 @@
+ #include <stdarg.h>
+ #include <stdlib.h>
+ #include <time.h>
++#include <unistd.h>
+ 
+ #if defined(HAVE_IOKIT_USB_IOUSBLIB_H)
+ #define DWORD UInt32
+@@ -616,13 +617,25 @@
+     }
+     intf.bAlternateSetting=kIOUSBFindInterfaceDontCare;
+ 
+-    ret = (*private->dev)->CreateInterfaceIterator(private->dev, &intf, &iter);
+-    usbInterface = IOIteratorNext(iter);
+-    IOObjectRelease(iter);
++    /* After SetConfiguration macOS publishes the interfaces a moment later:
++     * right away there are none on a pad just plugged in (Traxis: replugging
++     * a wired Xbox One controller during a game wasn't seen). Wait up to a
++     * second for it. */
++    for (int tries = 0; tries < 20; tries++)
++    {
++        ret = (*private->dev)->CreateInterfaceIterator(private->dev, &intf, &iter);
++        usbInterface = ret == kIOReturnSuccess ? IOIteratorNext(iter) : 0;
++        if (ret == kIOReturnSuccess) IOObjectRelease(iter);
++        if (usbInterface) break;
++        usleep(50000);
++    }
+     (*private->dev)->USBDeviceClose(private->dev);
+ 
+     if (!usbInterface)
++    {
++        ERR("The controller's interface didn't appear after configuring it\n");
+         return STATUS_UNSUCCESSFUL;
++    }
+ 
+     ret = IOCreatePlugInInterfaceForService(usbInterface,
+                                 kIOUSBInterfaceUserClientTypeID,

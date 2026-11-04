@@ -5,7 +5,7 @@ Traxis downloads these itself and checks each file against a SHA-256 checksum bu
 
 | Runner | Archive SHA-256 |
 |---|---|
-| `cx-26.3.0-r5` | `9354e617782bd8020bc6af19c09ed4d538cee2684f109e4b0ab2ad5187a4e62d` |
+| `cx-26.3.0-r6` | `c92f34ec097795d1b58373079ddf95f023b39cbeebe956443165a207557ece4d` |
 
 ## Sources (LGPL)
 

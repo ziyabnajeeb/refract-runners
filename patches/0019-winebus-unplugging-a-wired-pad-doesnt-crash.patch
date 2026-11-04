@@ -1,0 +1,65 @@
+--- a/dlls/winebus.sys/bus_xbox360.c
++++ b/dlls/winebus.sys/bus_xbox360.c
+@@ -142,6 +142,9 @@
+      * (0: a USB pad); started once Windows started the device. */
+     UInt8 padwire_slot;
+     BOOL padwire_started;
++
++    /* Traxis (patches/0019): stopped (unplugged or removed): its reads end. */
++    BOOL stopped;
+ };
+ 
+ static BOOL sequoia_or_later(void);
+@@ -521,6 +524,15 @@
+     struct xbox_device *private = impl_from_unix_device(device);
+     UInt32 numBytesRead = (UINT_PTR)arg0;
+ 
++    /* Traxis (patches/0019): a pad that was unplugged or stopped gets no
++     * new read: it would complete into a device being freed. */
++    if (private->stopped || result == kIOReturnAborted || result == kIOReturnNoDevice ||
++        result == kIOReturnNotResponding || result == kIOReturnNotOpen || result == kIOReturnOffline)
++    {
++        TRACE("read loop ends: %#x\n", result);
++        return;
++    }
++
+     if (private->gip)
+     {
+         TRACE("GIP read result %#x, %u bytes, type %#x\n", result, (unsigned)numBytesRead,
+@@ -541,11 +553,11 @@
+ 
+ static void xbox_device_destroy(struct unix_device *iface)
+ {
+-    struct xbox_device *impl = impl_from_unix_device(iface);
+-
+     TRACE("iface %p.\n", iface);
+ 
+-    free(impl);
++    /* Traxis (patches/0019): nothing to free: unix_device_decref frees the
++     * device after this, and hid_device_destroy still reads it (freeing it
++     * here too crashed winedevice.exe whenever a pad was removed). */
+ }
+ 
+ static NTSTATUS xbox_device_get_report_descriptor(struct unix_device *iface, BYTE *buffer,
+@@ -735,6 +747,13 @@
+ 
+     TRACE("iface %p.\n", iface);
+ 
++    /* Traxis (patches/0019): the run loop handles the pad's reads holding
++     * xbox_cs; tearing it down under it too means no read runs meanwhile,
++     * and none is delivered once its source is gone. Without it, unplugging
++     * a wired pad mid-game crashed winedevice.exe, and every controller in
++     * the bottle with it. */
++    pthread_mutex_lock(&xbox_cs);
++    ext->stopped = TRUE;
+     if (ext->interface) {
+         (*ext->interface)->USBInterfaceClose(ext->interface);
+         (*ext->interface)->Release(ext->interface);
+@@ -746,7 +765,6 @@
+     IOObjectRelease(ext->object);
+     (*ext->dev)->Release(ext->dev);
+ 
+-    pthread_mutex_lock(&xbox_cs);
+     list_remove(&ext->unix_device.entry);
+     pthread_mutex_unlock(&xbox_cs);
+ }

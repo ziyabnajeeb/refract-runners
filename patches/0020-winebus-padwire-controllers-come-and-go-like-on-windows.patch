@@ -1,0 +1,92 @@
+--- a/dlls/winebus.sys/bus_xbox360.c
++++ b/dlls/winebus.sys/bus_xbox360.c
+@@ -810,13 +810,15 @@
+  * (it loads the adapter's firmware and runs its radio). padwire serves a
+  * Unix socket in its data folder; messages both ways are
+  * [type][slot][length, 16-bit little-endian][payload]:
+- *   ADD (vendor, product, 16-bit each): a controller, created once;
+- *   GIP: one of its GIP packets, input from padwire, rumble to it.
+- * A controller stays while Wine runs, also when it or padwire goes away
+- * (at rest then), so a game keeps it and picks it up again when it's back.
++ *   ADD (vendor, product, 16-bit each): a controller connected;
++ *   GIP: one of its GIP packets, input from padwire, rumble to it;
++ *   REMOVE (patches/0020): it went away.
++ * A controller that goes away, or all of them when padwire does, leaves
++ * the game as on Windows and comes back as a new device.
+  * Wine tries to connect every two seconds while padwire isn't there. */
+ #define PADWIRE_ADD 1
+ #define PADWIRE_GIP 2
++#define PADWIRE_REMOVE 3
+ #define PADWIRE_SLOTS 16
+ 
+ static int padwire_fd = -1;
+@@ -859,7 +861,8 @@
+ 
+     TRACE("padwire controller %u\n", impl->padwire_slot);
+     impl->padwire_started = FALSE;
+-    padwire_pads[impl->padwire_slot] = NULL;
++    /* Traxis (patches/0020): it may be back already, as a new device */
++    if (padwire_pads[impl->padwire_slot] == impl) padwire_pads[impl->padwire_slot] = NULL;
+     pthread_mutex_lock(&xbox_cs);
+     list_remove(&impl->unix_device.entry);
+     pthread_mutex_unlock(&xbox_cs);
+@@ -890,13 +893,16 @@
+         .vid = vid,
+         .pid = pid,
+         .input = -1,
+-        .uid = 0x70ad0000 | slot,
+         .is_gamepad = TRUE,
+     };
++    static UInt8 generation;
+     char serial[16];
+     struct xbox_device *impl;
+ 
+     if (!slot || slot > PADWIRE_SLOTS || padwire_pads[slot]) return;
++    /* Traxis (patches/0020): a new ID each time, as the one before may
++     * still be leaving */
++    desc.uid = 0x70ad0000 | ++generation << 8 | slot;
+     padwire_set_string(desc.manufacturer, "Microsoft");
+     padwire_set_string(desc.product, "Xbox Wireless Controller");
+     snprintf(serial, sizeof(serial), "padwire-%u", slot);
+@@ -917,6 +923,20 @@
+     bus_event_queue_device_created(&event_queue, &impl->unix_device, &desc);
+ }
+ 
++/* Traxis (patches/0020): the controller in `slot` went away: as on
++ * Windows, it leaves the game, freeing its player for the next controller
++ * (a wired one, say); it comes back as a new device. */
++static void padwire_remove(UInt8 slot)
++{
++    struct xbox_device *impl;
++
++    if (!slot || slot > PADWIRE_SLOTS || !(impl = padwire_pads[slot])) return;
++    TRACE("padwire controller %u went away\n", slot);
++    padwire_rest(impl);
++    padwire_pads[slot] = NULL;
++    bus_event_queue_device_removed(&event_queue, &impl->unix_device);
++}
++
+ static void padwire_close(void)
+ {
+     unsigned int i;
+@@ -937,8 +957,9 @@
+     }
+     padwire_fd = -1;
+     padwire_len = 0;
+-    for (i = 1; i <= PADWIRE_SLOTS; i++)
+-        if (padwire_pads[i]) padwire_rest(padwire_pads[i]);
++    /* Traxis (patches/0020): padwire quits when the adapter is unplugged:
++     * its controllers leave, as on Windows */
++    for (i = 1; i <= PADWIRE_SLOTS; i++) padwire_remove(i);
+ }
+ 
+ static void padwire_read(CFSocketRef socket, CFSocketCallBackType type, CFDataRef address,
+@@ -965,6 +986,8 @@
+         if (padwire_len - used < 4 + size) break;
+         if (m[0] == PADWIRE_ADD && size >= 4)
+             padwire_add(slot, m[4] | m[5] << 8, m[6] | m[7] << 8);
++        else if (m[0] == PADWIRE_REMOVE)
++            padwire_remove(slot);
+         else if (m[0] == PADWIRE_GIP && slot && slot <= PADWIRE_SLOTS && padwire_pads[slot] &&
+                  padwire_pads[slot]->padwire_started)
+             gip_read(&padwire_pads[slot]->unix_device, m + 4, size);

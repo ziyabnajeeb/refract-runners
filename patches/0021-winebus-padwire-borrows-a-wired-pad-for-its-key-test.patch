@@ -1,0 +1,222 @@
+--- a/dlls/winebus.sys/bus_xbox360.c
++++ b/dlls/winebus.sys/bus_xbox360.c
+@@ -60,6 +60,7 @@
+ #include <IOKit/usb/IOUSBLib.h>
+ #include <IOKit/pwr_mgt/IOPMLib.h>
+ #include <CoreFoundation/CFSocket.h>
++#include <CoreFoundation/CFNumber.h>
+ #undef ULONG
+ #undef E_INVALIDARG
+ #undef E_OUTOFMEMORY
+@@ -145,6 +146,9 @@
+ 
+     /* Traxis (patches/0019): stopped (unplugged or removed): its reads end. */
+     BOOL stopped;
++
++    /* Traxis (patches/0021): its USB port (a wired pad), as padwire names it. */
++    UInt32 location;
+ };
+ 
+ static BOOL sequoia_or_later(void);
+@@ -379,6 +383,8 @@
+         padwire_send(impl->padwire_slot, data, size);
+         return;
+     }
++    /* patches/0021: lent to padwire, closed */
++    if (!impl->interface) return;
+     ret = (*impl->interface)->WritePipe(impl->interface, impl->out_pipe, (void *)data, size);
+     if (ret != kIOReturnSuccess) WARN("write failed, %#x\n", ret);
+ }
+@@ -741,6 +747,22 @@
+     return STATUS_SUCCESS;
+ }
+ 
++/* Closes the pad's USB interface and ends its reads; xbox_cs held. */
++static void xbox_device_close(struct xbox_device *ext)
++{
++    ext->stopped = TRUE;
++    if (ext->interface) {
++        (*ext->interface)->USBInterfaceClose(ext->interface);
++        (*ext->interface)->Release(ext->interface);
++        ext->interface = NULL;
++    }
++    if (ext->source) {
++        CFRunLoopRemoveSource(run_loop, ext->source, kCFRunLoopCommonModes);
++        CFRelease(ext->source);
++        ext->source = NULL;
++    }
++}
++
+ static void xbox_device_stop(struct unix_device *iface)
+ {
+     struct xbox_device *ext = impl_from_unix_device(iface);
+@@ -753,15 +775,7 @@
+      * a wired pad mid-game crashed winedevice.exe, and every controller in
+      * the bottle with it. */
+     pthread_mutex_lock(&xbox_cs);
+-    ext->stopped = TRUE;
+-    if (ext->interface) {
+-        (*ext->interface)->USBInterfaceClose(ext->interface);
+-        (*ext->interface)->Release(ext->interface);
+-    }
+-    if (ext->source) {
+-        CFRunLoopRemoveSource(run_loop, ext->source, kCFRunLoopCommonModes);
+-        CFRelease(ext->source);
+-    }
++    xbox_device_close(ext);
+     IOObjectRelease(ext->object);
+     (*ext->dev)->Release(ext->dev);
+ 
+@@ -812,14 +826,21 @@
+  * [type][slot][length, 16-bit little-endian][payload]:
+  *   ADD (vendor, product, 16-bit each): a controller connected;
+  *   GIP: one of its GIP packets, input from padwire, rumble to it;
+- *   REMOVE (patches/0020): it went away.
++ *   REMOVE (patches/0020): it went away;
++ *   LEND, RETURN (patches/0021; slot 0, the USB port's location, 32-bit):
++ *     padwire tests a wired pad the game has: Wine lets go of it (the game
++ *     sees it unplugged) and takes it back after.
+  * A controller that goes away, or all of them when padwire does, leaves
+- * the game as on Windows and comes back as a new device.
++ * the game as on Windows and comes back as a new device; a lent wired pad
++ * comes back when padwire does.
+  * Wine tries to connect every two seconds while padwire isn't there. */
+ #define PADWIRE_ADD 1
+ #define PADWIRE_GIP 2
+ #define PADWIRE_REMOVE 3
++#define PADWIRE_LEND 4
++#define PADWIRE_RETURN 5
+ #define PADWIRE_SLOTS 16
++#define PADWIRE_LENT 8
+ 
+ static int padwire_fd = -1;
+ static CFSocketRef padwire_socket;
+@@ -827,7 +848,17 @@
+ static UInt8 padwire_buf[4096];
+ static UInt32 padwire_len;
+ static struct xbox_device *padwire_pads[PADWIRE_SLOTS + 1];
++/* wired pads padwire has, by location (0: free) */
++static UInt32 padwire_lent[PADWIRE_LENT];
+ 
++static BOOL padwire_has(UInt32 location)
++{
++    unsigned int i;
++
++    for (i = 0; i < PADWIRE_LENT; i++) if (location && padwire_lent[i] == location) return TRUE;
++    return FALSE;
++}
++
+ static void padwire_send(UInt8 slot, const UInt8 *data, UInt32 size)
+ {
+     UInt8 header[4] = {PADWIRE_GIP, slot, size & 0xff, size >> 8};
+@@ -937,6 +968,67 @@
+     bus_event_queue_device_removed(&event_queue, &impl->unix_device);
+ }
+ 
++static void process_IOService_Device(io_object_t object);
++
++/* padwire tests the wired pad at `location`: let go of it */
++static void padwire_lend(UInt32 location)
++{
++    struct xbox_device *impl;
++    unsigned int i;
++
++    if (!location || padwire_has(location)) return;
++    for (i = 0; i < PADWIRE_LENT && padwire_lent[i]; i++);
++    if (i == PADWIRE_LENT) return;
++    padwire_lent[i] = location;
++    LIST_FOR_EACH_ENTRY(impl, &device_list, struct xbox_device, unix_device.entry)
++    {
++        if (impl->padwire_slot || impl->location != location) continue;
++        TRACE("lending the pad at %#x to padwire\n", location);
++        /* Let go of it now: the device is stopped only once the game closed
++         * it, seconds later. This is the run loop's thread, xbox_cs held. */
++        xbox_device_close(impl);
++        bus_event_queue_device_removed(&event_queue, &impl->unix_device);
++        break;
++    }
++}
++
++/* padwire is done with the wired pad at `location`: take it again, as if
++ * plugged in */
++static void padwire_return(UInt32 location)
++{
++    struct xbox_device *impl;
++    io_iterator_t iter;
++    io_object_t object;
++    unsigned int i;
++
++    for (i = 0; i < PADWIRE_LENT; i++) if (padwire_lent[i] == location) padwire_lent[i] = 0;
++    if (!location) return;
++    /* Already open (lent devices are closed, though maybe not yet stopped:
++     * that waits for this thread) */
++    LIST_FOR_EACH_ENTRY(impl, &device_list, struct xbox_device, unix_device.entry)
++        if (!impl->padwire_slot && impl->location == location && !impl->stopped) return;
++    TRACE("taking back the pad at %#x\n", location);
++    if (IOServiceGetMatchingServices(kIOMasterPortDefault, IOServiceMatching("IOUSBDevice"), &iter))
++        return;
++    while ((object = IOIteratorNext(iter)))
++    {
++        CFTypeRef value = IORegistryEntryCreateCFProperty(object, CFSTR("locationID"), NULL, 0);
++        UInt32 at = 0;
++
++        if (value && CFGetTypeID(value) == CFNumberGetTypeID())
++            CFNumberGetValue(value, kCFNumberSInt32Type, &at);
++        if (value) CFRelease(value);
++        if (at == location)
++        {
++            TRACE("found it again: %#x\n", object);
++            process_IOService_Device(object); /* keeps or releases it */
++        }
++        else
++            IOObjectRelease(object);
++    }
++    IOObjectRelease(iter);
++}
++
+ static void padwire_close(void)
+ {
+     unsigned int i;
+@@ -960,6 +1052,8 @@
+     /* Traxis (patches/0020): padwire quits when the adapter is unplugged:
+      * its controllers leave, as on Windows */
+     for (i = 1; i <= PADWIRE_SLOTS; i++) padwire_remove(i);
++    /* patches/0021: and the wired pads it had come back */
++    for (i = 0; i < PADWIRE_LENT; i++) if (padwire_lent[i]) padwire_return(padwire_lent[i]);
+ }
+ 
+ static void padwire_read(CFSocketRef socket, CFSocketCallBackType type, CFDataRef address,
+@@ -988,6 +1082,12 @@
+             padwire_add(slot, m[4] | m[5] << 8, m[6] | m[7] << 8);
+         else if (m[0] == PADWIRE_REMOVE)
+             padwire_remove(slot);
++        else if ((m[0] == PADWIRE_LEND || m[0] == PADWIRE_RETURN) && size >= 4)
++        {
++            UInt32 location = m[4] | m[5] << 8 | m[6] << 16 | (UInt32)m[7] << 24;
++            if (m[0] == PADWIRE_LEND) padwire_lend(location);
++            else padwire_return(location);
++        }
+         else if (m[0] == PADWIRE_GIP && slot && slot <= PADWIRE_SLOTS && padwire_pads[slot] &&
+                  padwire_pads[slot]->padwire_started)
+             gip_read(&padwire_pads[slot]->unix_device, m + 4, size);
+@@ -1078,6 +1178,12 @@
+ 
+     (*dev)->GetLocationID(dev, &uid);
+     desc.uid = uid;
++    /* Traxis (patches/0021): padwire is testing it */
++    if (padwire_has(uid))
++    {
++        TRACE("pad at %#x is lent to padwire\n", uid);
++        goto failed;
++    }
+     (*dev)->GetDeviceVendor(dev, &vid);
+     desc.vid = vid;
+     (*dev)->GetDeviceProduct(dev, &pid);
+@@ -1122,6 +1228,7 @@
+     list_add_tail(&device_list, &impl->unix_device.entry);
+     impl->object = object;
+     impl->dev = dev;
++    impl->location = uid;
+ 
+     bus_event_queue_device_created(&event_queue, &impl->unix_device, &desc);
+     return;

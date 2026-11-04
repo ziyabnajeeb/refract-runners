@@ -1,0 +1,60 @@
+--- a/dlls/kernelbase/process.c	2026-10-29 19:49:24
++++ b/dlls/kernelbase/process.c	2026-10-29 20:01:08
+@@ -497,6 +497,39 @@
+     RtlFreeHeap( GetProcessHeap(), 0, cur_dirW );
+     RtlFreeUnicodeString( &desktopW );
+     RtlFreeUnicodeString( &titleW );
++    return ret;
++}
++
++/* Traxis (patches/0017): Steam draws all its windows with its built-in
++ * Chromium, steamwebhelper.exe. Started as Steam starts it, its GPU work
++ * runs in a separate process drawing into the browser process's windows,
++ * which Wine's Mac driver can't show: Steam's windows stay black. Its main
++ * process (the one without --type=) gets Chromium's options to draw in
++ * process, without the GPU (which fails under Wine anyway, after a minute)
++ * and without the sandbox (which doesn't work under Wine). */
++static WCHAR *steamwebhelper_cmdline( const WCHAR *app_name, const WCHAR *cmdline )
++{
++    static const WCHAR *const options[] = { L"--in-process-gpu", L"--disable-gpu", L"--no-sandbox" };
++    static const WCHAR exe[] = L"steamwebhelper.exe";
++    size_t name_len = lstrlenW( app_name ), exe_len = ARRAY_SIZE(exe) - 1, len, i;
++    WCHAR *ret;
++
++    if (name_len < exe_len || wcsicmp( app_name + name_len - exe_len, exe )) return NULL;
++    if (name_len > exe_len && app_name[name_len - exe_len - 1] != '\\' && app_name[name_len - exe_len - 1] != '/')
++        return NULL;
++    if (wcsstr( cmdline, L"--type=" )) return NULL;
++
++    len = lstrlenW( cmdline ) + 1;
++    for (i = 0; i < ARRAY_SIZE(options); i++) len += lstrlenW( options[i] ) + 1;
++    if (!(ret = RtlAllocateHeap( GetProcessHeap(), 0, len * sizeof(WCHAR) ))) return NULL;
++    lstrcpyW( ret, cmdline );
++    for (i = 0; i < ARRAY_SIZE(options); i++)
++    {
++        if (wcsstr( cmdline, options[i] )) continue;
++        lstrcatW( ret, L" " );
++        lstrcatW( ret, options[i] );
++    }
++    TRACE( "Steam's browser: %s\n", debugstr_w(ret) );
+     return ret;
+ }
+ 
+@@ -545,6 +578,17 @@
+         app_name = name;
+     }
+ 
++    /* Traxis (patches/0017) */
++    {
++        WCHAR *steam = steamwebhelper_cmdline( app_name, tidy_cmdline );
++
++        if (steam)
++        {
++            if (tidy_cmdline != cmd_line) RtlFreeHeap( GetProcessHeap(), 0, tidy_cmdline );
++            tidy_cmdline = steam;
++        }
++    }
++
+     /* CW Hack 24938 */
+     if (cmd_line && wcsstr(cmd_line, L"EpicGamesLauncher.exe"))
+     {
