@@ -1,0 +1,76 @@
+Subject: winedbg: Auto mode writes its report to Wine's debug output
+
+winedbg --auto (Wine's crash report, with the crash dialog off) wrote the
+report (registers, backtrace, the faulting instruction, the modules) to
+the standard output it inherited from the program that crashed. For a GUI
+program that's often nowhere: a launcher's child started without
+inheriting handles has none, and a program can point its handles at a
+null device. The log then had "wine: Unhandled ... starting debugger..."
+and nothing after it.
+
+In auto mode the report now goes where that line went: Wine's debug
+output (__wine_dbg_output), the Unix stderr of whatever started Wine.
+"Debug" and "Details" in the crash dialog still set their own output, and
+any write to a handle that fails falls back to the debug output too.
+
+Checked with runners/tests/child-crash.c "invalid detached" (a launcher
+that starts its child with no handles and exits) under r6 on an M1:
+before, nothing after "starting debugger..."; after, the full report.
+
+--- a/programs/winedbg/winedbg.c
++++ b/programs/winedbg/winedbg.c
+@@ -86,13 +86,31 @@
+ static struct list      dbg_process_list = LIST_INIT(dbg_process_list);
+ 
+ struct dbg_internal_var         dbg_internal_vars[DBG_IV_LAST];
++
++/* Writes one piece of output. A program that crashed may have no standard
++ * handles (a GUI program started without inheriting any, as launchers do),
++ * and winedbg started for it inherits none: its report then goes to Wine's
++ * debug output, the Unix stderr, instead of nowhere. */
++static void dbg_write(const char* text, DWORD len)
++{
++    char line[4096 + 1];
++    DWORD w;
++
++    if (dbg_houtput && dbg_houtput != INVALID_HANDLE_VALUE &&
++        WriteFile(dbg_houtput, text, len, &w, NULL))
++        return;
++    len = min( len, sizeof(line) - 1 );
++    memcpy( line, text, len );
++    line[len] = 0;
++    __wine_dbg_output( line );
++}
+ 
+ static void dbg_outputA(const char* buffer, int len)
+ {
+     static char line_buff[4096];
+     static unsigned int line_pos;
+ 
+-    DWORD w, i;
++    DWORD i;
+ 
+     while (len > 0)
+     {
+@@ -107,7 +125,7 @@
+             if (len > 0) i = line_pos;  /* buffer is full, flush anyway */
+             else break;
+         }
+-        WriteFile(dbg_houtput, line_buff, i, &w, NULL);
++        dbg_write(line_buff, i);
+         memmove( line_buff, line_buff + i, line_pos - i );
+         line_pos -= i;
+     }
+--- a/programs/winedbg/tgt_active.c
++++ b/programs/winedbg/tgt_active.c
+@@ -896,6 +896,10 @@
+     DEBUG_EVENT de;
+ 
+     DBG_IVAR(BreakOnDllLoad) = 0;
++    /* The report goes where Wine's own "Unhandled exception" line went: the
++     * crashed program's handles may lead nowhere (none, or a null device).
++     * "Debug" and "Details" in the dialog set their own output below. */
++    dbg_houtput = INVALID_HANDLE_VALUE;
+ 
+     /* auto mode */
+     argc--; argv++;

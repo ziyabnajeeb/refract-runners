@@ -1,11 +1,11 @@
-# Traxis runners
+# Refract runners
 
-Wine builds for [Traxis](https://github.com/ziyabnajeeb), a Mac app for running Windows programs.
-Traxis downloads these itself and checks each file against a SHA-256 checksum built into the app.
+Wine builds for [Refract](https://github.com/ziyabnajeeb), a Mac app for running Windows programs.
+Refract downloads these itself and checks each file against a SHA-256 checksum built into the app.
 
 | Runner | Archive SHA-256 |
 |---|---|
-| `cx-26.3.0-r6` | `c92f34ec097795d1b58373079ddf95f023b39cbeebe956443165a207557ece4d` |
+| `cx-26.3.0-r7` | `972ebdee79016da5fa47810a7c94eabe2a0a0c2660d8ea44b5a501ccb9471c0c` |
 
 ## Sources (LGPL)
 
@@ -50,6 +50,6 @@ Wine is licensed under the GNU LGPL 2.1 or later. Each runner is built from:
 - wine-mono-10.4.1-x86.msi
 
 Build it yourself with the scripts in [`scripts/`](scripts/): `toolchain.sh`, then
-`build-wine.sh`, `smoke-test.sh` and `package.sh`. They come from the Traxis source
+`build-wine.sh`, `smoke-test.sh` and `package.sh`. They come from the Refract source
 tree and expect its layout: the CrossOver archive unpacked in `third_party/codeweavers/` and
 these files in `runners/`.

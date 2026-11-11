@@ -308,6 +308,11 @@ bundle_moltenvk() {
   echo "bundled libMoltenVK.dylib"
 }
 
+# Links into the dependencies as they were recorded when built: by the
+# folder's shape, not $DEPS itself, so deps built from a checkout that was
+# since moved or renamed (traxis-app -> refract-app) are still found.
+DEPS_LINK=/runners/build/deps/lib/
+
 needed_libs() {
   todo="$DEPS/lib/libfreetype.6.dylib $DEPS/lib/libgnutls.30.dylib"
   for lib in $(PKG_CONFIG_PATH=$DEPS/lib/pkgconfig pkg-config --libs-only-l $GST_WINE_PACKAGES); do
@@ -326,10 +331,10 @@ needed_libs() {
     f=$1
     shift
     todo="$*"
-    for dep in $(otool -L "$f" | awk 'NR > 1 { print $1 }' | grep "^$DEPS/lib/"); do
+    for dep in $(otool -L "$f" | awk 'NR > 1 { print $1 }' | grep -F "$DEPS_LINK"); do
       case " $seen " in
         *" $(basename "$dep") "*) ;;
-        *) seen="$seen $(basename "$dep")" todo="$todo $dep" ;;
+        *) seen="$seen $(basename "$dep")" todo="$todo $DEPS/lib/$(basename "$dep")" ;;
       esac
     done
   done
@@ -367,14 +372,32 @@ bundle_gstreamer() {
   echo "bundled GStreamer $GST ($(ls "$DIST/lib/gstreamer-1.0" | wc -l | tr -d ' ') plugins)"
 }
 
-# Points `file`'s links to $DEPS/lib at `to` (e.g. @loader_path/..) instead.
+# Points `file`'s links into the deps (see DEPS_LINK) at `to` (e.g.
+# @loader_path/..) instead.
 relink() { # <file> <to>
-  otool -L "$1" | awk 'NR > 1 { print $1 }' | grep "^$DEPS/lib/" | while read -r dep; do
+  otool -L "$1" | awk 'NR > 1 { print $1 }' | grep -F "$DEPS_LINK" | while read -r dep; do
     install_name_tool -change "$dep" "$2/$(basename "$dep")" "$1"
   done
-  # pkg-config's -rpath to $DEPS/lib means nothing on other Macs.
-  otool -l "$1" | grep -q "path $DEPS/lib " && install_name_tool -delete_rpath "$DEPS/lib" "$1"
+  # pkg-config's -rpath to the deps means nothing on other Macs.
+  otool -l "$1" | awk '$1 == "path" { print $2 }' | grep -F "${DEPS_LINK%/}" | while read -r rpath; do
+    install_name_tool -delete_rpath "$rpath" "$1"
+  done
   codesign --force --sign - "$1" 2>/dev/null
+}
+
+# Fails if anything in the runner still links into a build folder: a runner
+# must be self-contained (checked after bundling).
+check_self_contained() {
+  bad=$(find "$DIST" -type f \( -name '*.dylib' -o -name '*.so' -o -perm -u+x \) -print 2>/dev/null |
+    while read -r f; do
+      otool -L "$f" 2>/dev/null | awk 'NR > 1 { print $1 }' | grep -F "/runners/build/" | sed "s|^|$f: |"
+    done)
+  if [ -n "$bad" ]; then
+    echo "FAIL: the runner links into build folders:" >&2
+    echo "$bad" | head -20 >&2
+    return 1
+  fi
+  echo "runner is self-contained"
 }
 
 deps() {
@@ -521,7 +544,7 @@ addons() {
 install() {
   cd "$BUILD" && run make install
   for so in "$DIST"/lib/wine/x86_64-unix/*.so; do
-    otool -L "$so" | grep -q "$DEPS/lib/" && relink "$so" @loader_path/../..
+    otool -L "$so" | grep -qF "$DEPS_LINK" && relink "$so" @loader_path/../..
   done
   return 0
 }
@@ -565,7 +588,8 @@ case $STEP in
   deps) deps ;;
   gstreamer) deps_glib && deps_gstreamer && deps_ffmpeg && bundle_libs && bundle_gstreamer ;;
   vulkan) deps_moltenvk && bundle_moltenvk ;;
-  bundle) bundle_libs && bundle_gstreamer && bundle_moltenvk ;;
+  bundle) bundle_libs && bundle_gstreamer && bundle_moltenvk && check_self_contained ;;
+  check) check_self_contained ;;
   source) patch_source ;;
   configure) shift || true; configure "$@" ;;
   build) build ;;
@@ -573,6 +597,7 @@ case $STEP in
   addons) addons ;;
   components) components && dxvk ;;
   dxvk) dxvk ;;
-  all) deps && patch_source && configure && build && install && addons && components && dxvk ;;
+  all) deps && patch_source && configure && build && install && addons && components && dxvk &&
+    check_self_contained ;;
   *) echo "unknown step: $STEP" >&2; exit 2 ;;
 esac

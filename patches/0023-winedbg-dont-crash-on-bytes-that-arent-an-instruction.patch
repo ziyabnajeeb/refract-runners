@@ -1,0 +1,34 @@
+Subject: winedbg: Don't crash on bytes that aren't an instruction
+
+When Capstone can't decode the bytes at an address (0x0e, PUSH CS, is
+invalid in 64-bit code), cs_disasm returns 0 and leaves insn NULL, and
+memory_disasm_one_x86_insn read insn[0] anyway. winedbg then crashed while
+writing a crash report ("winedbg: Internal crash at ..."), so a program
+that stops on such a byte, as programs that plant a fault do, got a report
+cut off before the faulting instruction, and without its module list.
+
+It now prints "(bad) 0x0e" and steps one byte, as objdump does.
+
+Checked with runners/tests/child-crash.c ("invalid" mode) under r6 on an
+M1: before, the report ended at "winedbg: Internal crash" and the program's
+exit code was winedbg's (0xc0000354); after, it shows "(bad) 0x0e", the
+module list, and the program ends with its own 0xc000001d. The "ud2" and
+"fault" modes report as before.
+
+--- a/programs/winedbg/memory.c
++++ b/programs/winedbg/memory.c
+@@ -791,6 +791,14 @@
+     cs_option( handle, CS_OPT_SYNTAX, CS_OPT_SYNTAX_ATT );
+     cs_option( handle, CS_OPT_DETAIL, CS_OPT_ON );
+     count = cs_disasm( handle, buffer, len, addr->Offset, 0, &insn );
++    if (!count)
++    {
++        /* Not an instruction in this mode (0x0e is PUSH CS, invalid in
++         * 64-bit code): say so and step one byte, as objdump does. */
++        if (display) dbg_printf( "(bad) 0x%02x", buffer[0] );
++        addr->Offset++;
++        return;
++    }
+ 
+     if (display)
+     {

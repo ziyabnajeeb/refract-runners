@@ -8,7 +8,7 @@ RUNNERS=$(pwd)
 . "$RUNNERS/scripts/version.sh"
 RUNNER=${1:-$RUNNERS/build/dist/$ID}
 . "$RUNNERS/toolchain/env.sh"
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/traxis-smoke.XXXXXX")
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/refract-smoke.XXXXXX")
 trap 'WINEPREFIX=$WORK/prefix "$RUNNER/bin/wineserver" -k 2>/dev/null || true; rm -rf "$WORK"' EXIT
 
 for arch in x86_64 i686; do

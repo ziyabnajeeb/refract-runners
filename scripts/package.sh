@@ -37,7 +37,7 @@ min_macos = "14.0"
 
 [components.activate]
 # Searched before Wine's own d3d11/dxgi (patches/0002). Logs go to stderr,
-# which Traxis keeps in the bottle's log, instead of files next to the game.
+# which Refract keeps in the bottle's log, instead of files next to the game.
 env = { WINEDLLPATH_PREPEND = "{runner}/lib/dxmt", DXMT_LOG_PATH = "none" }
 TOML
 fi
