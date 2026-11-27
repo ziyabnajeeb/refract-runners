@@ -1,0 +1,113 @@
+winemac: report a program's first window and first Metal frame
+
+When Refract started the program (REFRACT_GRAPHICS_DIRS set), the Mac driver
+writes "refract-window:<tab>exe" when the program first shows a real window
+(at least 200x150) and "refract-frame:<tab>exe" when it first takes a Metal
+drawable (every Metal view's layer is WineMetalLayer, CW hack 22435). Refract
+uses them to end "Launching…" when the window is up, and to tell a Direct3D
+program whose window never draws (design/launchers-and-per-app-graphics.md
+§9.7, option c). Plain Wine prints nothing.
+
+diff -u a/dlls/winemac.drv/d3dmetal_objc.m b/dlls/winemac.drv/d3dmetal_objc.m
+--- a/dlls/winemac.drv/d3dmetal_objc.m	2026-11-28 00:05:11
++++ b/dlls/winemac.drv/d3dmetal_objc.m	2026-11-28 00:05:37
+@@ -35,6 +35,9 @@
+ #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
+ 
+ 
++/* Refract (macdrv_main.c): reports a program's first Metal frame. */
++extern void refract_report(const char *what);
++
+ @implementation WineMetalLayer
+ 
+     /* Extend [CAMetalLayer nextDrawable] so client_surface_present() can be
+@@ -67,6 +70,8 @@
+             }
+         }
+ 
++        /* Refract: the program drew its first Metal frame. */
++        refract_report("frame");
+         return [super nextDrawable];
+     }
+ 
+diff -u a/dlls/winemac.drv/macdrv.h b/dlls/winemac.drv/macdrv.h
+--- a/dlls/winemac.drv/macdrv.h	2026-11-28 00:05:11
++++ b/dlls/winemac.drv/macdrv.h	2026-11-28 00:05:37
+@@ -119,6 +119,12 @@
+ 
+ extern struct macdrv_thread_data *macdrv_init_thread_data(void);
+ 
++/* Refract: the program's file name (lower case) when Refract started it
++ * (REFRACT_GRAPHICS_DIRS set), else empty; its first window and first Metal
++ * frame are reported on stderr. */
++extern char refract_exe[256];
++extern void refract_report(const char *what);
++
+ static inline struct macdrv_thread_data *macdrv_thread_data(void)
+ {
+     return (struct macdrv_thread_data *)(UINT_PTR)NtUserGetThreadInfo()->driver_data;
+diff -u a/dlls/winemac.drv/macdrv_main.c b/dlls/winemac.drv/macdrv_main.c
+--- a/dlls/winemac.drv/macdrv_main.c	2026-11-28 00:05:11
++++ b/dlls/winemac.drv/macdrv_main.c	2026-11-28 00:05:37
+@@ -486,12 +486,47 @@
+ /***********************************************************************
+  *              macdrv_init
+  */
++char refract_exe[256];
++
++/* Refract: one line on stderr ("refract-<what>:<tab>exe"), once per kind
++ * per process; only when Refract started the program. */
++void refract_report(const char *what)
++{
++    static char said[2][16];
++    int i;
++
++    if (!refract_exe[0]) return;
++    for (i = 0; i < 2 && said[i][0]; i++)
++        if (!strcmp(said[i], what)) return;
++    if (i < 2) snprintf(said[i], sizeof(said[i]), "%s", what);
++    fprintf(stderr, "refract-%s:\t%s\n", what, refract_exe);
++}
++
++static void refract_init(void)
++{
++    const WCHAR *name, *p;
++    unsigned int i;
++
++    if (!getenv("REFRACT_GRAPHICS_DIRS")) return;
++    name = NtCurrentTeb()->Peb->ProcessParameters->ImagePathName.Buffer;
++    if (!name) return;
++    if ((p = wcsrchr(name, '\\'))) name = p + 1;
++    for (i = 0; name[i] && i < sizeof(refract_exe) - 1; i++)
++    {
++        WCHAR c = name[i];
++        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
++        refract_exe[i] = (c >= 32 && c < 128) ? c : '?';
++    }
++    refract_exe[i] = 0;
++}
++
+ static NTSTATUS macdrv_init(void *arg)
+ {
+     struct init_params *params = arg;
+     SessionAttributeBits attributes;
+     OSStatus status;
+ 
++    refract_init();
+     app_icon_callback = params->app_icon_callback;
+     app_quit_request_callback = params->app_quit_request_callback;
+     regcreateopenkeyexa_callback = params->regcreateopenkeyexa_callback;
+diff -u a/dlls/winemac.drv/window.c b/dlls/winemac.drv/window.c
+--- a/dlls/winemac.drv/window.c	2026-11-28 00:05:11
++++ b/dlls/winemac.drv/window.c	2026-11-28 00:05:37
+@@ -687,6 +687,10 @@
+         activate = activate_on_focus_time && (NtGetTickCount() - activate_on_focus_time < 2000);
+     macdrv_order_cocoa_window(data->cocoa_window, prev_window, next_window, activate);
+     data->on_screen = TRUE;
++    /* Refract: the program's first real window (not a tiny helper). */
++    if (data->rects.window.right - data->rects.window.left >= 200 &&
++        data->rects.window.bottom - data->rects.window.top >= 150)
++        refract_report("window");
+ 
+     info.cbSize = sizeof(info);
+     if (NtUserGetGUIThreadInfo(NtUserGetWindowThread(data->hwnd, NULL), &info) && info.hwndFocus &&

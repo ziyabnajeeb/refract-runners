@@ -1,0 +1,171 @@
+ntdll: graphics backend per program (RefractGraphics), and what it loaded
+
+Refract names a graphics backend per program in
+HKCU\Software\Wine\AppDefaults\<exe>, value RefractGraphics (d3dmetal,
+dxmt, dxvk or wined3d), and passes the runner's folders for them in
+REFRACT_GRAPHICS_DIRS ("name=dir;name=dir"). At process start, before the
+first DLL loads, the chosen backend's folder goes first and the other
+backends' folders are dropped, so a launcher and the game it starts can
+use different backends in one bottle. D3DMetal also gets
+CX_ACTIVE_GRAPHICS_BACKEND=d3dmetal in that process only (read with getenv
+in win32u); any other choice unsets it. No value, an unknown backend or no
+table: nothing changes.
+
+With the table set, each graphics DLL a process loads as a built-in (d3d9,
+d3d10core, d3d11, d3d12, d3d12core, dxgi) is reported on stderr as
+"refract-graphics:<tab>exe<tab>dll<tab>path", so Refract records which
+backend served each program. design/launchers-and-per-app-graphics.md §4, §9.5.
+
+--- a/dlls/ntdll/unix/loader.c	2026-11-27 23:37:45
++++ b/dlls/ntdll/unix/loader.c	2026-11-27 23:37:45
+@@ -1506,7 +1506,35 @@
+     }
+     return status;
+ }
++
++
++/* Refract: the program's file name (lower case), set when Refract passed
++ * its backend table; graphics DLLs it loads are reported with it. */
++static char refract_exe[256];
++
++/* Refract: one line on stderr for each graphics DLL a program loads as a
++ * built-in, with the file it came from, so Refract can record which backend
++ * served it ("refract-graphics:<tab>exe<tab>dll<tab>path"). Only when Refract
++ * passed its table; plain Wine prints nothing. */
++static void refract_graphics_report( const char *path )
++{
++    static const char * const names[] = { "d3d9", "d3d10core", "d3d11", "d3d12", "d3d12core", "dxgi" };
++    const char *base = strrchr( path, '/' );
++    unsigned int i;
++    size_t len;
+ 
++    if (!refract_exe[0]) return;
++    base = base ? base + 1 : path;
++    for (i = 0; i < ARRAY_SIZE(names); i++)
++    {
++        len = strlen( names[i] );
++        if (!strncmp( base, names[i], len ) && (!strcmp( base + len, ".dll" ) || !strcmp( base + len, ".so" )))
++        {
++            fprintf( stderr, "refract-graphics:\t%s\t%s.dll\t%s\n", refract_exe, names[i], path );
++            return;
++        }
++    }
++}
+ 
+ /***********************************************************************
+  *           find_builtin_dll
+@@ -1634,6 +1662,7 @@
+     if (found_image) status = STATUS_NOT_SUPPORTED;
+     WARN( "cannot find builtin library for %s\n", debugstr_us(nt_name) );
+  done:
++    if (NT_SUCCESS(status)) refract_graphics_report( ptr );
+     if (NT_SUCCESS(status) && ext)
+     {
+         strcpy( ext, ".so" );
+@@ -2221,7 +2250,98 @@
+     //NtProtectVirtualMemory(proc, (void **)hooked_function, &size, old_protect, &old_protect);
+ }
+ #endif
++
++/* Refract: per-program graphics. Refract names a graphics backend per
++ * program in HKCU\Software\Wine\AppDefaults\<exe>, value RefractGraphics
++ * (d3dmetal, dxmt, dxvk or wined3d), and passes this runner's folders for
++ * them in REFRACT_GRAPHICS_DIRS ("name=dir;name=dir"). Before the first DLL
++ * loads, the chosen backend's folder goes first and the other backends'
++ * folders are dropped, so no DLL of the set comes from another backend; the
++ * backend's environment is set in this process only. Programs without the
++ * value keep the bottle's setting (WINEDLLPATH_PREPEND); an unknown or
++ * missing backend changes nothing. */
++static void refract_graphics_init( const WCHAR *app_name )
++{
++    static const WCHAR valueW[] = {'R','e','f','r','a','c','t','G','r','a','p','h','i','c','s',0};
++    const char *dirs = getenv( "REFRACT_GRAPHICS_DIRS" );
++    char buffer[offsetof(KEY_VALUE_PARTIAL_INFORMATION, Data[32 * sizeof(WCHAR)])];
++    KEY_VALUE_PARTIAL_INFORMATION *info = (KEY_VALUE_PARTIAL_INFORMATION *)buffer;
++    char name[32], *table, *entry, *next, *chosen = NULL, *names[8], *folders[8];
++    OBJECT_ATTRIBUTES attr;
++    UNICODE_STRING nameW, valW;
++    HANDLE root, key;
++    NTSTATUS status;
++    const WCHAR *p;
++    ULONG size;
++    unsigned int i, j, k, len, count;
+ 
++    if (!dirs || !*dirs) return;
++    if ((p = wcsrchr( app_name, '\\' ))) app_name = p + 1;
++    for (i = 0; app_name[i] && i < sizeof(refract_exe) - 1; i++)
++    {
++        WCHAR c = app_name[i];
++        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
++        refract_exe[i] = (c < 128 && c >= 32) ? c : '?';
++    }
++    refract_exe[i] = 0;
++    if (open_hkcu_key( "Software\\Wine\\AppDefaults", &root )) return;
++    init_unicode_string( &nameW, app_name );
++    InitializeObjectAttributes( &attr, &nameW, OBJ_CASE_INSENSITIVE, root, NULL );
++    status = NtOpenKey( &key, KEY_QUERY_VALUE, &attr );
++    NtClose( root );
++    if (status) return;
++    init_unicode_string( &valW, valueW );
++    status = NtQueryValueKey( key, &valW, KeyValuePartialInformation, buffer, sizeof(buffer), &size );
++    NtClose( key );
++    if (status || info->Type != REG_SZ) return;
++
++    len = min( info->DataLength / sizeof(WCHAR), sizeof(name) - 1 );
++    for (i = j = 0; i < len; i++)
++    {
++        WCHAR c = ((const WCHAR *)info->Data)[i];
++        if (!c) break;
++        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
++        if (c > 127 || c == '=' || c == ';') return;
++        name[j++] = c;
++    }
++    name[j] = 0;
++    if (!j) return;
++
++    /* the table: up to 8 "name=dir" pairs */
++    if (!(table = strdup( dirs ))) return;
++    for (entry = table, count = 0; entry && count < ARRAY_SIZE(names); entry = next)
++    {
++        char *eq;
++        if ((next = strchr( entry, ';' ))) *next++ = 0;
++        if (!(eq = strchr( entry, '=' )) || eq == entry || !eq[1]) continue;
++        *eq = 0;
++        names[count] = entry;
++        folders[count++] = eq + 1;
++    }
++    for (k = 0; k < count; k++) if (!strcmp( names[k], name )) chosen = folders[k];
++    /* an unknown or missing backend changes nothing */
++    if (!chosen && strcmp( name, "wined3d" ))
++    {
++        WARN( "%s: no folder for graphics backend %s\n", debugstr_w(app_name), name );
++        free( table );
++        return;
++    }
++
++    /* drop every backend's folder, then put the chosen one first */
++    for (k = 0; k < count; k++)
++    {
++        for (i = j = 0; dll_paths[i]; i++)
++            if (strcmp( dll_paths[i], folders[k] )) dll_paths[j++] = dll_paths[i];
++        dll_paths[j] = NULL;
++    }
++    if (chosen) prepend_dll_path( chosen );  /* the table stays allocated */
++    else free( table );
++
++    if (!strcmp( name, "d3dmetal" )) setenv( "CX_ACTIVE_GRAPHICS_BACKEND", "d3dmetal", 1 );
++    else unsetenv( "CX_ACTIVE_GRAPHICS_BACKEND" );
++    TRACE( "%s: graphics %s from %s\n", debugstr_w(app_name), name, chosen ? chosen : "(wine)" );
++}
++
+ /***********************************************************************
+  *           start_main_thread
+  */
+@@ -2240,6 +2360,7 @@
+     init_startup_info();
+     *(ULONG_PTR *)&peb->CloudFileFlags = get_image_address();
+     set_load_order_app_name( main_wargv[0] );
++    refract_graphics_init( main_wargv[0] );
+     init_thread_stack( teb, 0, 0, 0 );
+     NtCreateKeyedEvent( &keyed_event, GENERIC_READ | GENERIC_WRITE, NULL, 0 );
+     load_ntdll();

@@ -29,6 +29,8 @@ done
 "x86_64-w64-mingw32-clang" -O2 -o "$WORK/import-check.exe" tests/import-check.c
 "x86_64-w64-mingw32-clang" -O2 -o "$WORK/server-gone.exe" tests/server-gone.c
 "x86_64-w64-mingw32-clang" -O2 -o "$WORK/process-info.exe" tests/process-info.c
+"x86_64-w64-mingw32-clang" -O2 -o "$WORK/plain.exe" tests/graphics-per-program.c
+cp "$WORK/plain.exe" "$WORK/chosen.exe"
 
 export WINEPREFIX=$WORK/prefix WINEDEBUG=-all
 # Same as the [env] in runner.toml.in.
@@ -65,6 +67,14 @@ done
 echo "   wine-mono and wine-gecko installed"
 
 fail=0
+
+# Installed release runners must be exactly their release archives: a dev
+# build written into one fails here (check-installed.sh).
+# (Only in Refract's own repository: it reads data/runners/ pins.)
+if [ -f "$RUNNERS/scripts/check-installed.sh" ] && [ -d "$RUNNERS/../data/runners" ]; then
+  echo "== installed release runners"
+  sh "$RUNNERS/scripts/check-installed.sh" || { echo "FAIL: an installed release runner was changed" >&2; fail=1; }
+fi
 for arch in x86_64 i686; do
   echo "== hello-$arch.exe"
   set +e
@@ -235,6 +245,30 @@ code=$?
 set -e
 echo "$out" | grep -E "MISMATCH" | sed 's/^/   /'
 [ $code -eq 0 ] || { echo "FAIL: process-info.exe ($code mismatch(es))" >&2; fail=1; }
+
+# A graphics backend per program (patch 0044): with the bottle on DXMT, a
+# program named DXVK in AppDefaults\<exe>\RefractGraphics gets DXVK's
+# d3d11 and dxgi, a program without the value DXMT's, and an unknown name
+# changes nothing. Compared by the DLLs' SizeOfImage.
+echo "== graphics-per-program.exe"
+image_size() { python3 -c 'import sys,struct;d=open(sys.argv[1],"rb").read();o=struct.unpack_from("<I",d,0x3c)[0];print(struct.unpack_from("<I",d,o+80)[0])' "$1"; }
+dxmt_d3d11=$(image_size "$RUNNER/lib/dxmt/x86_64-windows/d3d11.dll")
+dxvk_d3d11=$(image_size "$RUNNER/lib/dxvk/x86_64-windows/d3d11.dll")
+gpp() {
+  REFRACT_GRAPHICS_DIRS="dxmt=$RUNNER/lib/dxmt;dxvk=$RUNNER/lib/dxvk" WINEDLLPATH_PREPEND="$RUNNER/lib/dxmt" \
+    run "$RUNNER/bin/wine" "$WORK/$1" 2>/dev/null | sed -n 's/^d3d11.dll: //p' | tr -d '\r'
+}
+graphics_value() {
+  run "$RUNNER/bin/wine" reg add 'HKCU\Software\Wine\AppDefaults\chosen.exe' /v RefractGraphics /d "$1" /f >/dev/null 2>&1
+}
+graphics_value dxvk
+plain=$(gpp plain.exe)
+chosen=$(gpp chosen.exe)
+graphics_value nonesuch
+unknown=$(gpp chosen.exe)
+echo "   plain $plain (DXMT $dxmt_d3d11), chosen $chosen (DXVK $dxvk_d3d11), unknown $unknown"
+[ "$plain" = "$dxmt_d3d11" ] && [ "$chosen" = "$dxvk_d3d11" ] && [ "$unknown" = "$dxmt_d3d11" ] ||
+  { echo "FAIL: graphics-per-program.exe" >&2; fail=1; }
 
 # A program whose wineserver is gone must end, not spin writing "Failed to
 # send server register wait" (patch 0039; msync, the runner's default sync).

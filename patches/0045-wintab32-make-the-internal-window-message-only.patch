@@ -1,0 +1,53 @@
+wintab32: Make the internal window message-only. (upstream 040b8e74)
+
+Backport of Tim Clem's upstream Wine commit 040b8e744ee8f6bb0ce6f026d9e83c999c2184f1
+(2026-04-15). wintab32's hidden "WineTabletClass" window answered 0 to every
+message it didn't handle, WM_QUERYENDSESSION included, so any program that
+loads wintab32 (every Qt app: HoYoPlay, Garena) vetoed the bottle's end of
+session and Refract's Quit left it running. The window is now message-only
+(no broadcasts) and passes other messages to DefWindowProcW.
+
+--- a/dlls/wintab32/wintab32.c	2026-11-28 00:01:37
++++ b/dlls/wintab32/wintab32.c	2026-11-28 00:01:37
+@@ -73,8 +73,8 @@
+             TRACE("Initialization\n");
+             DisableThreadLibraryCalls(hInstDLL);
+             TABLET_Register();
+-            hwndDefault = CreateWindowW(L"WineTabletClass", L"Tablet",
+-                                        WS_POPUPWINDOW,0,0,0,0,0,0,hInstDLL,0);
++            hwndDefault = CreateWindowW(L"WineTabletClass", L"Tablet", 0,
++                                        0, 0, 0, 0, HWND_MESSAGE, 0, hInstDLL, 0);
+             if (!hwndDefault)
+                 return FALSE;
+             break;
+@@ -101,9 +101,6 @@
+ 
+     switch(uMsg)
+     {
+-        case WM_NCCREATE:
+-            return TRUE;
+-
+         case WT_PACKET:
+             {
+                 WTPACKET packet;
+@@ -116,7 +113,7 @@
+                                    (WPARAM)packet.pkSerialNumber,
+                                    (LPARAM)handler->handle, FALSE);
+                 }
+-                break;
++                return 0;
+             }
+         case WT_PROXIMITY:
+             {
+@@ -129,8 +126,9 @@
+                         TABLET_PostTabletMessage(handler, WT_PROXIMITY,
+                                                 (WPARAM)handler->handle, lParam, TRUE);
+                 }
+-                break;
++                return 0;
+             }
+     }
+-    return 0;
++
++    return DefWindowProcW(hwnd, uMsg, wParam, lParam);
+ }
