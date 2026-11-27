@@ -1,0 +1,30 @@
+Subject: vkd3d: Create copy queue timestamp query heaps
+
+CheckFeatureSupport reports CopyQueueTimestampQueriesSupported when the
+copy queue's Vulkan family has timestamp bits, but CreateQueryHeap had no
+case for D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP and returned
+E_INVALIDARG for it: a program that checked the feature and then used it
+failed. It is the same Vulkan timestamp query pool; EndQuery and
+ResolveQueryData already work by query type (TIMESTAMP). Without the
+feature it still returns E_INVALIDARG, as D3D12 does.
+
+Checked with runners/tests/d3d12/d3d12-queues.cpp ("timestamps-copy").
+
+diff --color -ru a/libs/vkd3d/libs/vkd3d/resource.c b/libs/vkd3d/libs/vkd3d/resource.c
+--- a/libs/vkd3d/libs/vkd3d/resource.c	2026-11-11 21:42:46
++++ b/libs/vkd3d/libs/vkd3d/resource.c	2026-11-11 21:42:46
+@@ -4609,6 +4609,14 @@
+             break;
+ 
+         case D3D12_QUERY_HEAP_TYPE_TIMESTAMP:
++        case D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP:
++            if (desc->Type == D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP
++                    && !device->feature_options3.CopyQueueTimestampQueriesSupported)
++            {
++                WARN("Copy queue timestamp queries are not supported.\n");
++                vkd3d_free(object);
++                return E_INVALIDARG;
++            }
+             pool_info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+             pool_info.pipelineStatistics = 0;
+             break;

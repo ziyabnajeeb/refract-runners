@@ -284,7 +284,12 @@ deps_moltenvk() {
     done
     log=$RUNNERS/build/moltenvk.log
     echo "building MoltenVK (log: $log)"
-    if ! (cd "$src" && unset CC CXX OBJC &&
+    # MoltenVK's projects (and the dependencies fetchDependencies builds) ask
+    # for macOS 10.15, which current Xcode refuses ("supported deployment
+    # target versions is 12.0 to ..."). Build them for our own minimum.
+    xcconfig=$RUNNERS/build/moltenvk-deployment.xcconfig
+    echo "MACOSX_DEPLOYMENT_TARGET = $MACOSX_DEPLOYMENT_TARGET" > "$xcconfig"
+    if ! (cd "$src" && unset CC CXX OBJC && export XCODE_XCCONFIG_FILE="$xcconfig" &&
       ./fetchDependencies --macos --spirv-cross-root "$RUNNERS/build/src/spirv-cross" &&
       make macos) >"$log" 2>&1; then
       tail -20 "$log" >&2
@@ -502,6 +507,11 @@ configure() {
     GSTREAMER_CFLAGS="$(PKG_CONFIG_PATH=$DEPS/lib/pkgconfig pkg-config --cflags $GST_WINE_PACKAGES)" \
     GSTREAMER_LIBS="$(PKG_CONFIG_PATH=$DEPS/lib/pkgconfig pkg-config --libs $GST_WINE_PACKAGES)" \
     LDFLAGS="-L$MOLTENVK/lib" \
+    `# pipe2() is in the macOS 27 SDK but not in macOS 26 or older; with` \
+    `# MACOSX_DEPLOYMENT_TARGET below 27 it's weak-linked, resolves to NULL on` \
+    `# older Macs, and ntdll.so crashes opening its first pipe (init_thread_pipe).` \
+    `# Wine falls back to pipe() + fcntl, as runners built with older SDKs do.` \
+    ac_cv_func_pipe2=no \
     --prefix="$DIST" \
     --with-vulkan \
     --host=x86_64-apple-darwin \
@@ -584,6 +594,16 @@ components() {
   echo "bundled DXMT $DXMT"
 }
 
+# Refract's own small Windows tools (runners/tools/), into lib/refract/:
+# window-report.exe lists a prefix's open windows and their text, so an
+# install waiting on a dialog can name it. Ours, built from source here.
+tools() {
+  mkdir -p "$DIST/lib/refract"
+  x86_64-w64-mingw32-clang -O2 -mconsole -o "$DIST/lib/refract/window-report.exe" \
+    "$RUNNERS/tools/window-report.c" -luser32 &&
+    echo "built window-report.exe"
+}
+
 case $STEP in
   deps) deps ;;
   gstreamer) deps_glib && deps_gstreamer && deps_ffmpeg && bundle_libs && bundle_gstreamer ;;
@@ -595,9 +615,10 @@ case $STEP in
   build) build ;;
   install) install ;;
   addons) addons ;;
-  components) components && dxvk ;;
+  components) components && dxvk && tools ;;
+  tools) tools ;;
   dxvk) dxvk ;;
-  all) deps && patch_source && configure && build && install && addons && components && dxvk &&
+  all) deps && patch_source && configure && build && install && addons && components && dxvk && tools &&
     check_self_contained ;;
   *) echo "unknown step: $STEP" >&2; exit 2 ;;
 esac

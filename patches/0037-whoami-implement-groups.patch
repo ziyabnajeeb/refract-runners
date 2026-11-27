@@ -1,0 +1,141 @@
+Subject: whoami: Implement /groups
+
+`whoami /groups` returned 1 with no output, so an installer's
+"am I an administrator?" check (`whoami /groups | find "S-1-5-32-544"`) or
+"am I elevated?" (`find "S-1-16-12288"`) always answered no. It now lists the
+process token's groups (name, type, SID, attributes; table, list or CSV) and
+its integrity level, as Windows does. Wine's user is an administrator, so
+BUILTIN\Administrators is listed as enabled; the label reflects the token.
+
+Checked with runners/tests/honest-tools.c. Upstream candidate.
+
+diff -ru a/programs/whoami/main.c b/programs/whoami/main.c
+--- a/programs/whoami/main.c	2026-11-25 19:00:10
++++ b/programs/whoami/main.c	2026-11-25 19:00:33
+@@ -219,6 +219,116 @@
+     return 0;
+ }
+ 
++static void group_line(enum format format, const WCHAR *name, const WCHAR *type, const WCHAR *sid,
++                       const WCHAR *attributes)
++{
++    switch (format)
++    {
++    case FORMAT_CSV:
++        output_write(L"\"", -1); output_write(name, -1);
++        output_write(L"\",\"", -1); output_write(type, -1);
++        output_write(L"\",\"", -1); output_write(sid, -1);
++        output_write(L"\",\"", -1); output_write(attributes, -1);
++        output_write(L"\"\n", -1);
++        break;
++    case FORMAT_LIST:
++        output_write(L"Group Name: ", -1); output_write(name, -1);
++        output_write(L"\nType:       ", -1); output_write(type, -1);
++        output_write(L"\nSID:        ", -1); output_write(sid, -1);
++        output_write(L"\nAttributes: ", -1); output_write(attributes, -1);
++        output_write(L"\n\n", -1);
++        break;
++    default:
++        output_write(name, -1); output_write(L" ", 1);
++        output_write(type, -1); output_write(L" ", 1);
++        output_write(sid, -1); output_write(L" ", 1);
++        output_write(attributes, -1); output_write(L"\n", 1);
++        break;
++    }
++}
++
++static const WCHAR *group_type(SID_NAME_USE use)
++{
++    switch (use)
++    {
++    case SidTypeWellKnownGroup: return L"Well-known group";
++    case SidTypeAlias: return L"Alias";
++    default: return L"Group";
++    }
++}
++
++/* whoami /groups: every group of the process token (an administrator's token includes
++ * BUILTIN\\Administrators, S-1-5-32-544, enabled when elevated and "deny only" when limited), then
++ * its integrity level, which installers check to learn whether they run elevated. */
++static int groups(enum format format, BOOL skip_header)
++{
++    TOKEN_GROUPS *token_groups;
++    TOKEN_MANDATORY_LABEL *label;
++    WCHAR name[256], domain[256], full[514], attributes[128], *sid_string;
++    DWORD i, name_len, domain_len;
++    SID_NAME_USE use;
++
++    if (!(token_groups = get_token(TokenGroups)))
++    {
++        ERR("get_token(TokenGroups) failed\n");
++        return 1;
++    }
++
++    if (format != FORMAT_CSV && !skip_header)
++        output_write(L"\nGROUP INFORMATION\n-----------------\n\n", -1);
++    if (format != FORMAT_LIST && !skip_header)
++        output_write(format == FORMAT_CSV ? L"\"Group Name\",\"Type\",\"SID\",\"Attributes\"\n"
++                                          : L"Group Name Type SID Attributes\n", -1);
++
++    for (i = 0; i < token_groups->GroupCount; i++)
++    {
++        SID_AND_ATTRIBUTES *g = &token_groups->Groups[i];
++
++        if ((g->Attributes & SE_GROUP_LOGON_ID) == SE_GROUP_LOGON_ID) continue;
++        if (!ConvertSidToStringSidW(g->Sid, &sid_string)) continue;
++        name_len = ARRAY_SIZE(name);
++        domain_len = ARRAY_SIZE(domain);
++        if (!LookupAccountSidW(NULL, g->Sid, name, &name_len, domain, &domain_len, &use))
++        {
++            wcscpy(full, sid_string);
++            use = SidTypeGroup;
++        }
++        else if (domain[0])
++            swprintf(full, ARRAY_SIZE(full), L"%s\\%s", domain, name);
++        else
++            wcscpy(full, name);
++
++        if (g->Attributes & SE_GROUP_USE_FOR_DENY_ONLY)
++            wcscpy(attributes, L"Group used for deny only");
++        else
++        {
++            attributes[0] = 0;
++            if (g->Attributes & SE_GROUP_MANDATORY) wcscat(attributes, L"Mandatory group, ");
++            if (g->Attributes & SE_GROUP_ENABLED_BY_DEFAULT) wcscat(attributes, L"Enabled by default, ");
++            if (g->Attributes & SE_GROUP_ENABLED) wcscat(attributes, L"Enabled group, ");
++            if (g->Attributes & SE_GROUP_OWNER) wcscat(attributes, L"Group owner, ");
++            if (attributes[0]) attributes[wcslen(attributes) - 2] = 0;
++        }
++        group_line(format, full, group_type(use), sid_string, attributes);
++        LocalFree(sid_string);
++    }
++    free(token_groups);
++
++    if ((label = get_token(TokenIntegrityLevel)) && ConvertSidToStringSidW(label->Label.Sid, &sid_string))
++    {
++        name_len = ARRAY_SIZE(name);
++        domain_len = ARRAY_SIZE(domain);
++        if (LookupAccountSidW(NULL, label->Label.Sid, name, &name_len, domain, &domain_len, &use) && domain[0])
++            swprintf(full, ARRAY_SIZE(full), L"%s\\%s", domain, name);
++        else
++            wcscpy(full, sid_string);
++        group_line(format, full, L"Label", sid_string, L"");
++        LocalFree(sid_string);
++    }
++    free(label);
++    return 0;
++}
++
+ static int user(enum format format, BOOL skip_header)
+ {
+     PSID sid;
+@@ -397,6 +507,9 @@
+ 
+     if ((arg & ARG_ALL) == ARG_USER)
+         return user(format, arg & ARG_NH);
++
++    if ((arg & ARG_ALL) == ARG_GROUPS)
++        return groups(format, arg & ARG_NH);
+ 
+     FIXME("stub\n");
+     return 1;

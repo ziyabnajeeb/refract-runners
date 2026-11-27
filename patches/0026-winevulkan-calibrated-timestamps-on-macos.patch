@@ -1,0 +1,33 @@
+Subject: winevulkan: Calibrated timestamps on macOS
+
+winevulkan offers Windows programs VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER
+by mapping it to a host clock, but had no mapping on macOS. So no host time
+domain reached the PE side, vkd3d found "no acceptable host time domain",
+and ID3D12CommandQueue::GetClockCalibration returned 0 for both the GPU and
+CPU timestamps. Engines use that pair to place GPU timings on the CPU's
+timeline (frame pacing, dynamic resolution, GPU profilers).
+
+On macOS both clocks come from mach_continuous_time(): ntdll's
+monotonic_counter() (QueryPerformanceCounter) in 100 ns ticks, and
+MoltenVK's CLOCK_MONOTONIC_RAW in nanoseconds. Map to CLOCK_MONOTONIC_RAW;
+the existing conversion (ns / 100) then gives QueryPerformanceCounter
+values exactly.
+
+Checked with runners/tests/d3d12/d3d12-queues.cpp ("clock-calibration").
+
+diff --color -ru a/dlls/winevulkan/vulkan.c b/dlls/winevulkan/vulkan.c
+--- a/dlls/winevulkan/vulkan.c	2026-11-11 21:42:46
++++ b/dlls/winevulkan/vulkan.c	2026-11-11 21:42:46
+@@ -584,7 +584,11 @@
+ 
+ static inline VkTimeDomainEXT get_performance_counter_time_domain(void)
+ {
+-#if !defined(__APPLE__) && defined(HAVE_CLOCK_GETTIME)
++#ifdef __APPLE__
++    /* ntdll's monotonic_counter() is mach_continuous_time() in 100 ns ticks,
++     * and MoltenVK's CLOCK_MONOTONIC_RAW is mach_continuous_time() in ns. */
++    return VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_EXT;
++#elif defined(HAVE_CLOCK_GETTIME)
+ # ifdef CLOCK_MONOTONIC_RAW
+     return VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_EXT;
+ # else

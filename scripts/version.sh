@@ -2,5 +2,5 @@
 # and our revision. Raise REVISION for a new build of the same sources (new
 # patches, components); the id names the folder, archive and release.
 CX_VERSION=26.3.0
-REVISION=7
+REVISION=8
 ID=cx-$CX_VERSION-r$REVISION

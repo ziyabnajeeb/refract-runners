@@ -1,0 +1,277 @@
+Subject: wmic: "where", /format:list and /format:csv; Win32_Process CreationDate, ProcessId
+
+Purpose: launchers ask Windows about a process by id to know whether a game
+they started is still running. Netmarble Launcher (Electron) runs
+
+  wmic process where "processid=N" get ProcessId,Caption,ExecutablePath,CreationDate /format:list
+
+and reads NAME=VALUE lines (after powershell Get-Process, which Wine
+doesn't have). Wine's wmic had no "where" and no /format, and Win32_Process
+had no CreationDate, so every check failed ("Command not supported") and the
+launcher answered "the game isn't running" (2026-11-27, Solo Leveling).
+
+- wmic: "ALIAS where CONDITION get ..." adds the WQL WHERE; /format:list
+  prints NAME=VALUE lines per instance; /format:csv a "Node,NAME,..." header
+  and a line per instance; other switches are ignored as before.
+- No match: "No Instance(s) Available." on stderr, stdout empty. The stream
+  is confirmed by Windows users' reports (the message is hidden with 2>&1
+  redirection; stdout empty when nothing matches). Windows' exit code for
+  this case is NOT confirmed by any source found; this patch returns 0 (a
+  query that ran and matched nothing). Verify on Windows before upstreaming.
+- wbemprox: Win32_Process gains CreationDate (WMI datetime
+  yyyymmddHHMMSS.ffffff+UUU, local time, offset in minutes, from
+  GetProcessTimes), and ProcessId / ParentProcessId are spelled as Windows
+  spells them. WMI names stay case-insensitive: "get ProcessID" and
+  "where ProcessID=N" still work; answers use Windows' spelling, which
+  callers compare case-sensitively.
+
+Upstream status: Wine's own code (wmic, wbemprox); candidate for upstream
+submission with the rest of the r8 round (0035-0039).
+Proving test: runners/tests/process-info.c (in scripts/smoke-test.sh).
+
+--- a/dlls/wbemprox/builtin.c
++++ b/dlls/wbemprox/builtin.c
+@@ -399,12 +399,13 @@
+ {
+     { L"Caption",         CIM_STRING|COL_FLAG_DYNAMIC },
+     { L"CommandLine",     CIM_STRING|COL_FLAG_DYNAMIC },
++    { L"CreationDate",    CIM_DATETIME|COL_FLAG_DYNAMIC },
+     { L"Description",     CIM_STRING|COL_FLAG_DYNAMIC },
+     { L"ExecutablePath",  CIM_STRING|COL_FLAG_DYNAMIC },
+     { L"Handle",          CIM_STRING|COL_FLAG_DYNAMIC|COL_FLAG_KEY },
+     { L"Name",            CIM_STRING|COL_FLAG_DYNAMIC },
+-    { L"ParentProcessID", CIM_UINT32 },
+-    { L"ProcessID",       CIM_UINT32 },
++    { L"ParentProcessId", CIM_UINT32 },
++    { L"ProcessId",       CIM_UINT32 },
+     { L"ThreadCount",     CIM_UINT32 },
+     { L"WorkingSetSize",  CIM_UINT64 },
+     /* methods */
+@@ -984,6 +985,7 @@
+ {
+     const WCHAR *caption;
+     const WCHAR *commandline;
++    const WCHAR *creationdate;
+     const WCHAR *description;
+     const WCHAR *executablepath;
+     const WCHAR *handle;
+@@ -3747,6 +3749,32 @@
+     return NULL; /* FIXME handle different process case */
+ }
+ 
++/* A process's start time as a CIM datetime in local time, as Windows reports it
++ * (e.g. "20261127015709.123456+300"); NULL when the process can't be opened. */
++static WCHAR *get_process_creationdate( DWORD process_id )
++{
++    HANDLE process = OpenProcess( PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process_id );
++    FILETIME create, exit, kernel, user;
++    TIME_ZONE_INFORMATION tzi;
++    SYSTEMTIME utc, local;
++    DWORD status;
++    LONG bias;
++    WCHAR *ret = NULL;
++
++    if (!process) return NULL;
++    if (GetProcessTimes( process, &create, &exit, &kernel, &user ) && FileTimeToSystemTime( &create, &utc ) &&
++        SystemTimeToTzSpecificLocalTime( NULL, &utc, &local ) &&
++        (status = GetTimeZoneInformation( &tzi )) != TIME_ZONE_ID_INVALID &&
++        (ret = malloc( 26 * sizeof(WCHAR) )))
++    {
++        bias = tzi.Bias + (status == TIME_ZONE_ID_DAYLIGHT ? tzi.DaylightBias : tzi.StandardBias);
++        swprintf( ret, 26, L"%04u%02u%02u%02u%02u%02u.%06u%+04d", local.wYear, local.wMonth, local.wDay,
++                  local.wHour, local.wMinute, local.wSecond, local.wMilliseconds * 1000, -bias );
++    }
++    CloseHandle( process );
++    return ret;
++}
++
+ static WCHAR *get_executablepath( DWORD process_id )
+ {
+     DWORD size = MAX_PATH;
+@@ -3796,6 +3824,7 @@
+         rec = (struct record_process *)(table->data + offset);
+         rec->caption        = wcsdup( entry.szExeFile );
+         rec->commandline    = get_cmdline( entry.th32ProcessID );
++        rec->creationdate   = get_process_creationdate( entry.th32ProcessID );
+         rec->description    = wcsdup( entry.szExeFile );
+         rec->executablepath = get_executablepath( entry.th32ProcessID  );
+         swprintf( handle, ARRAY_SIZE( handle ), L"%u", entry.th32ProcessID );
+--- a/programs/wmic/main.c
++++ b/programs/wmic/main.c
+@@ -36,6 +36,9 @@
+ WINE_DEFAULT_DEBUG_CHANNEL(wmic);
+ 
+ #define MAX_STRING    4096
++#define FORMAT_TABLE  0
++#define FORMAT_LIST   1
++#define FORMAT_CSV    2
+ static const struct
+ {
+     const WCHAR *alias;
+@@ -229,7 +232,7 @@
+         WINE_FIXME( "Could not convert variant, vt %u.\n", vt );
+ }
+ 
+-static int query_prop( const WCHAR *class, int argc, WCHAR *argv[] )
++static int query_prop( const WCHAR *class, const WCHAR *where, int format, int argc, WCHAR *argv[] )
+ {
+     HRESULT hr;
+     IWbemLocator *locator = NULL;
+@@ -244,7 +247,7 @@
+     VARIANT v;
+     int i;
+ 
+-    WINE_TRACE( "%s", debugstr_w(class) );
++    WINE_TRACE( "%s where %s format %d", debugstr_w(class), debugstr_w(where), format );
+     for (i = 0; i < argc; i++) WINE_TRACE( " %s", debugstr_w(argv[i]) );
+     WINE_TRACE( "\n" );
+ 
+@@ -279,13 +282,89 @@
+     }
+ 
+     len = lstrlenW( class ) + lstrlenW( proplist ) + ARRAY_SIZE(L"SELECT * FROM ");
++    if (where) len += lstrlenW( where ) + ARRAY_SIZE(L" WHERE ");
+     if (!(query = SysAllocStringLen( NULL, len ))) goto done;
+-    swprintf( query, len, L"SELECT %s FROM %s", proplist, class );
++    if (where) swprintf( query, len, L"SELECT %s FROM %s WHERE %s", proplist, class, where );
++    else swprintf( query, len, L"SELECT %s FROM %s", proplist, class );
+ 
+     if (!(wql = SysAllocString(L"WQL" ))) goto done;
+     hr = IWbemServices_ExecQuery( services, wql, query, flags, NULL, &result );
+     if (hr != S_OK) goto done;
++
++    /* Refract (patches/0043): /format:list prints NAME=VALUE lines per instance, /format:csv a
++     * Node,NAME,... header and a line per instance, and no match says so on stderr, as Windows'
++     * wmic does (launchers read these). */
++    IEnumWbemClassObject_Next( result, WBEM_INFINITE, 1, &obj, &count );
++    if (!count)
++    {
++        output_error( STRING_NO_INSTANCES );
++        ret = 0;
++        goto done;
++    }
++    IWbemClassObject_Release( obj );
++    IEnumWbemClassObject_Reset( result );
++
++    if (format == FORMAT_CSV)
++    {
++        WCHAR node[MAX_COMPUTERNAME_LENGTH + 1];
++        DWORD size = ARRAY_SIZE(node);
++        BOOL header = FALSE;
++
++        if (!GetComputerNameW( node, &size )) node[0] = 0;
++        output_string( L"\n" );
++        for (;;)
++        {
++            IEnumWbemClassObject_Next( result, WBEM_INFINITE, 1, &obj, &count );
++            if (!count) break;
++            if (!header)
++            {
++                output_string( L"Node" );
++                IWbemClassObject_BeginEnumeration( obj, WBEM_FLAG_NONSYSTEM_ONLY );
++                while (IWbemClassObject_Next( obj, 0, &name, NULL, NULL, NULL ) == S_OK)
++                {
++                    output_string( L",%s", name );
++                    SysFreeString( name );
++                }
++                output_string( L"\n" );
++                header = TRUE;
++            }
++            output_string( L"%s", node );
++            IWbemClassObject_BeginEnumeration( obj, WBEM_FLAG_NONSYSTEM_ONLY );
++            while (IWbemClassObject_Next( obj, 0, NULL, &v, NULL, NULL ) == S_OK)
++            {
++                convert_to_bstr( &v );
++                output_string( L",%s", V_BSTR( &v ) );
++                VariantClear( &v );
++            }
++            output_string( L"\n" );
++            IWbemClassObject_Release( obj );
++        }
++        ret = 0;
++        goto done;
++    }
+ 
++    if (format == FORMAT_LIST)
++    {
++        for (;;)
++        {
++            IEnumWbemClassObject_Next( result, WBEM_INFINITE, 1, &obj, &count );
++            if (!count) break;
++            output_string( L"\n\n" );
++            IWbemClassObject_BeginEnumeration( obj, WBEM_FLAG_NONSYSTEM_ONLY );
++            while (IWbemClassObject_Next( obj, 0, &name, &v, NULL, NULL ) == S_OK)
++            {
++                convert_to_bstr( &v );
++                output_string( L"%s=%s\n", name, V_BSTR( &v ) );
++                VariantClear( &v );
++                SysFreeString( name );
++            }
++            IWbemClassObject_Release( obj );
++        }
++        output_string( L"\n\n" );
++        ret = 0;
++        goto done;
++    }
++
+     for (;;) /* get column width */
+     {
+         IEnumWbemClassObject_Next( result, WBEM_INFINITE, 1, &obj, &count );
+@@ -352,7 +431,9 @@
+ static int process_args( int argc, WCHAR *argv[] )
+ {
+     const WCHAR *class;
+-    int i;
++    const WCHAR *where = NULL;
++    int format = FORMAT_TABLE;
++    int i, end;
+ 
+     if (!wcscmp( argv[0], L"/?" ))
+     {
+@@ -399,11 +480,30 @@
+     if (++i >= argc)
+         goto not_supported;
+ 
++    if (!wcsicmp( argv[i], L"where" ))
++    {
++        if (++i >= argc)
++            goto not_supported;
++        where = argv[i];
++        if (++i >= argc)
++            goto not_supported;
++    }
++
+     if (!wcsicmp( argv[i], L"get" ))
+     {
+         if (++i >= argc)
+             goto not_supported;
+-        return query_prop( class, argc - i, argv + i );
++        /* switches after the properties: /format:list and /format:csv; others are ignored */
++        for (end = i; end < argc && argv[end][0] != '/'; end++) ;
++        for (; end < argc; argc--)
++        {
++            if (!wcsicmp( argv[argc - 1], L"/format:list" )) format = FORMAT_LIST;
++            else if (!wcsicmp( argv[argc - 1], L"/format:csv" )) format = FORMAT_CSV;
++            else WINE_FIXME( "switch %s not supported\n", debugstr_w(argv[argc - 1]) );
++        }
++        if (i >= argc)
++            goto not_supported;
++        return query_prop( class, where, format, argc - i, argv + i );
+     }
+ 
+ not_supported:
+--- a/programs/wmic/wmic.h
++++ b/programs/wmic/wmic.h
+@@ -24,3 +24,4 @@
+ #define STRING_INVALID_PATH             104
+ #define STRING_USAGE                    105
+ #define STRING_HELP                     106
++#define STRING_NO_INSTANCES             107
+--- a/programs/wmic/wmic.rc
++++ b/programs/wmic/wmic.rc
+@@ -30,4 +30,5 @@
+     STRING_INVALID_PATH, "Error: Invalid syntax for PATH\n"
+     STRING_USAGE, "Supply a command\n"
+     STRING_HELP, "Example usage: wmic ALIAS get PROPERTY[,PROPERTY2,...]\n"
++    STRING_NO_INSTANCES, "No Instance(s) Available.\n"
+ }

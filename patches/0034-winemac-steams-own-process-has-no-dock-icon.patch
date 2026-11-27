@@ -1,0 +1,91 @@
+--- a/dlls/winemac.drv/macdrv_main.c
++++ b/dlls/winemac.drv/macdrv_main.c
+@@ -43,6 +43,7 @@
+ C_ASSERT(NUM_EVENT_TYPES <= sizeof(macdrv_event_mask) * 8);
+ 
+ int topmost_float_inactive = TOPMOST_FLOAT_INACTIVE_NONFULLSCREEN;
++int no_dock_icon = 0;
+ bool capture_displays_for_fullscreen = false;
+ BOOL allow_vsync = TRUE;
+ BOOL allow_set_gamma = TRUE;
+@@ -281,6 +282,49 @@
+  *
+  * Set up the Mac driver options.
+  */
++/* Refract (patches/0034): Steam's own steam.exe keeps only hidden windows
++ * (its messaging, its tray icon, which Wine shows in the menu bar); Steam's
++ * window belongs to its browser, which keeps its Dock icon. When steam.exe
++ * shows one of its small dialogs, Wine makes it a Dock app for good: a second
++ * Steam icon in the Dock that shows nothing and restores nothing. Like
++ * CrossOver's own list (CW HACK 24141), Steam's own steam.exe (steamclient.dll
++ * beside it) never becomes a Dock app; its dialogs still show.
++ * (docs/design/steam-macos-controller.md section 7.) */
++static BOOL is_steam_client(const WCHAR *path)
++{
++    static const WCHAR exeW[] = {'s','t','e','a','m','.','e','x','e',0};
++    static const WCHAR dllW[] = {'s','t','e','a','m','c','l','i','e','n','t','.','d','l','l',0};
++    static const WCHAR prefixW[] = {'\\','?','?','\\',0};
++    const WCHAR *name = path, *p;
++    WCHAR buffer[MAX_PATH + 32];
++    UNICODE_STRING str;
++    OBJECT_ATTRIBUTES attr;
++    FILE_BASIC_INFORMATION info;
++    size_t dir_len, prefix_len, i;
++
++    if (!path) return FALSE;
++    for (p = path; *p; p++) if (*p == '\\' || *p == '/') name = p + 1;
++    for (i = 0; exeW[i]; i++)
++    {
++        WCHAR c = name[i];
++        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
++        if (c != exeW[i]) return FALSE;
++    }
++    if (name[i]) return FALSE;
++
++    dir_len = name - path;
++    prefix_len = path[0] == '\\' ? 0 : ARRAY_SIZE(prefixW) - 1;
++    if (prefix_len + dir_len + ARRAY_SIZE(dllW) > ARRAY_SIZE(buffer)) return FALSE;
++    memcpy(buffer, prefixW, prefix_len * sizeof(WCHAR));
++    memcpy(buffer + prefix_len, path, dir_len * sizeof(WCHAR));
++    memcpy(buffer + prefix_len + dir_len, dllW, sizeof(dllW));
++    str.Buffer = buffer;
++    str.Length = lstrlenW(buffer) * sizeof(WCHAR);
++    str.MaximumLength = sizeof(buffer);
++    InitializeObjectAttributes(&attr, &str, OBJ_CASE_INSENSITIVE, 0, NULL);
++    return !NtQueryAttributesFile(&attr, &info) && !(info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY);
++}
++
+ static void setup_options(void)
+ {
+     static const WCHAR macdriverW[] = {'\\','M','a','c',' ','D','r','i','v','e','r',0};
+@@ -294,6 +338,8 @@
+     /* open the app-specific key */
+ 
+     appname = NtCurrentTeb()->Peb->ProcessParameters->ImagePathName.Buffer;
++    no_dock_icon = is_steam_client(appname);
++    if (no_dock_icon) TRACE("Steam's own steam.exe: no Dock icon\n");
+     if ((p = wcsrchr(appname, '/'))) appname = p + 1;
+     if ((p = wcsrchr(appname, '\\'))) appname = p + 1;
+     len = lstrlenW(appname);
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -130,6 +130,7 @@
+ /* main */
+ extern bool macdrv_err_on;
+ extern int topmost_float_inactive;
++extern int no_dock_icon; /* Refract (patches/0034) */
+ extern bool capture_displays_for_fullscreen;
+ /* CrossOver Hack 10912: Mac Edit menu */
+ extern int mac_edit_menu;
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -315,7 +315,8 @@
+                 });
+ 
+                 exeName = [NSRunningApplication currentApplication].executableURL.lastPathComponent;
+-                if ([blacklistedProcesses containsObject:exeName])
++                /* Refract (patches/0034): Steam's own steam.exe (macdrv_main.c). */
++                if (no_dock_icon || [blacklistedProcesses containsObject:exeName])
+                 {
+                     /* Try to honor the activation request regardless. */
+                     if (activateIfTransformed)

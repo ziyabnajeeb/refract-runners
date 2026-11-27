@@ -1,0 +1,33 @@
+Subject: ntdll: RtlVirtualUnwind2 accepts NULL optional outputs
+
+On Windows, RtlVirtualUnwind2's HandlerData, EstablisherFrame and
+HandlerRoutine outputs may be NULL; Wine's x86_64 version wrote through
+them, so a caller passing NULL crashed in ntdll (a write to address 0).
+Forza Horizon 5 (Steam) does this on its loading-tips screen, as reported
+by the fh5-d3dmetal-fix project.
+
+NULL outputs now point at locals, before the ARM64EC path too, which hands
+them on.
+
+Checked with runners/tests/unwind-null.c: on r7 it crashed writing to
+address 0 in RtlVirtualUnwind2; with this patch both checks pass and the
+unwound frame matches RtlVirtualUnwind's.
+
+diff --color -ru a/dlls/ntdll/unwind.c b/dlls/ntdll/unwind.c
+--- a/dlls/ntdll/unwind.c	2026-11-12 01:58:57
++++ b/dlls/ntdll/unwind.c	2026-11-12 01:59:07
+@@ -2045,6 +2045,14 @@
+     struct UNWIND_INFO *info;
+     unsigned int i, prolog_offset;
+     BOOL mach_frame = FALSE, chained = FALSE;
++    PEXCEPTION_ROUTINE unused_handler;
++    ULONG_PTR unused_frame;
++    void *unused_data;
++
++    /* The outputs are optional on Windows: callers may pass NULL. */
++    if (!data) data = &unused_data;
++    if (!frame_ret) frame_ret = &unused_frame;
++    if (!handler_ret) handler_ret = &unused_handler;
+ 
+ #ifdef __arm64ec__
+     if (RtlIsEcCode( pc ))

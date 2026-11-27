@@ -1,0 +1,61 @@
+Subject: Write pending timestamps before query results are copied
+
+On Apple GPUs (counter sampling at stage boundaries), vkCmdWriteTimestamp
+only queues a sample; MVKCommandEncoder encodes queued samples when the
+current Metal encoder ends. vkCmdCopyQueryPoolResults uses a BLIT encoder,
+and after transfer-only commands one is already open, so it was reused:
+nothing ended, and the copy read the timestamp before it was written. A
+D3D12 program bracketing copy work with timestamps (vkd3d: EndQuery,
+CopyBufferRegion, EndQuery, ResolveQueryData) got 0 for the second one.
+With compute or render work in between, the encoder switch flushed it, so
+those timings were right.
+
+The copy now first ends the open encoder if timestamps are pending. Query
+copies aren't allowed inside a render pass, so this never splits one.
+
+Checked with runners/tests/d3d12/d3d12-queues.cpp ("timestamps-copy", and
+"timestamps-direct" with argument buffers off, where only copies are timed).
+
+diff --color -ru a/MoltenVK/MoltenVK/Commands/MVKCmdQueries.mm b/MoltenVK/MoltenVK/Commands/MVKCmdQueries.mm
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdQueries.mm	2026-11-11 22:11:31
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdQueries.mm	2026-11-11 22:11:31
+@@ -143,6 +143,8 @@
+ }
+ 
+ void MVKCmdCopyQueryPoolResults::encode(MVKCommandEncoder* cmdEncoder) {
++    // Timestamps written since the open Metal encoder began aren't sampled until it ends.
++    cmdEncoder->encodePendingTimestampStageCounterSamples();
+     // What happens now depends on whether or not I was added before or after the query ended.
+     if (!_queryPool->areQueriesDeviceAvailable(_query, _queryCount) && mvkIsAnyFlagEnabled(_flags, VK_QUERY_RESULT_WAIT_BIT)) {
+         // Defer this until the queries will be done.
+diff --color -ru a/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.h b/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.h
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.h	2026-11-11 22:11:31
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.h	2026-11-11 22:11:31
+@@ -328,6 +328,13 @@
+ 	 */
+ 	void endCurrentMetalEncoding();
+ 
++	/**
++	 * Encodes timestamps that are waiting for the current Metal encoder to end, by ending it.
++	 * A command that reads query results calls this first: otherwise, if it reuses the open
++	 * encoder (a BLIT one, after transfer-only commands), it reads those timestamps unwritten.
++	 */
++	void encodePendingTimestampStageCounterSamples();
++
+ 	/** Ends encoding operations on the current Metal command encoder if it is a rendering encoder. */
+ 	void endMetalRenderEncoding();
+ 
+diff --color -ru a/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm b/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm	2026-11-11 22:11:31
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm	2026-11-11 22:11:31
+@@ -1104,6 +1104,10 @@
+ void MVKCommandEncoder::encodeTimestampStageCounterSamples() {}
+ #endif
+ 
++void MVKCommandEncoder::encodePendingTimestampStageCounterSamples() {
++	if ( !_timestampStageCounterQueries.empty() ) { endCurrentMetalEncoding(); }
++}
++
+ id<MTLFence> MVKCommandEncoder::getStageCountersMTLFence() {
+ 	if ( !_stageCountersMTLFence ) {
+ 		// Create MTLFence as local ref and pass to completion handler

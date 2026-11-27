@@ -1,0 +1,64 @@
+Subject: vkd3d-shader/hlsl: Store to structured buffers
+
+Wine's HLSL compiler (d3dcompiler_47 is vkd3d-shader) refused any store
+to a RWStructuredBuffer ("E5017: Structured buffers store is not
+implemented"), so programs that compile compute shaders at run time
+(tools, some engines, mod loaders) failed at the compile step. The parser
+already built the store (element index and value) and the DXBC and SPIR-V
+backends already know store_structured; only code generation was missing.
+
+Stores of a whole element of a numeric type (uint, float4, int2 ...) now
+generate store_structured u#.mask, index, byte offset 0, value, and the
+TPF writer emits the instruction. Stores to fields of a struct element are
+still rejected by the parser as before ("Non-direct structured resource
+store"); that needs byte offsets threaded through resource stores.
+
+Checked with runners/tests/d3d12/d3d12-shaders.cpp ("structured-store",
+now compiled and executed: i*i in every lane) and d3d12-descriptors.cpp.
+
+diff --color -ru a/libs/vkd3d/libs/vkd3d-shader/hlsl_codegen.c b/libs/vkd3d/libs/vkd3d-shader/hlsl_codegen.c
+--- a/libs/vkd3d/libs/vkd3d-shader/hlsl_codegen.c	2026-11-11 22:52:46
++++ b/libs/vkd3d/libs/vkd3d-shader/hlsl_codegen.c	2026-11-11 22:52:46
+@@ -11893,8 +11893,29 @@
+ 
+     if (resource_type->sampler_dim == HLSL_SAMPLER_DIM_STRUCTURED_BUFFER)
+     {
+-        hlsl_fixme(ctx, &store->node.loc, "Structured buffers store is not implemented.");
+-        return false;
++        static const struct hlsl_constant_value zero;
++
++        /* A whole element of a numeric type: store_structured u#.mask,
++         * index, byte offset 0, value. Stores to fields of a struct element
++         * are rejected by the parser before this ("Non-direct structured
++         * resource store"). */
++        if (!hlsl_is_numeric_type(resource_type->e.resource.format))
++        {
++            hlsl_fixme(ctx, &store->node.loc, "Store to a structured buffer of non-numeric type.");
++            return false;
++        }
++
++        if (!(ins = generate_vsir_add_program_instruction(ctx, program, &instr->loc, VSIR_OP_STORE_STRUCTURED, 1, 3)))
++            return false;
++
++        if (!sm4_generate_vsir_init_dst_param_from_deref(ctx, program, &ins->dst[0],
++                &store->resource, &instr->loc, store->writemask))
++            return false;
++
++        vsir_src_from_hlsl_node(&ins->src[0], ctx, coords, VKD3DSP_WRITEMASK_ALL);
++        vsir_src_from_hlsl_constant_value(&ins->src[1], ctx, &zero, VSIR_DATA_U32, 1, 0);
++        vsir_src_from_hlsl_node(&ins->src[2], ctx, value, VKD3DSP_WRITEMASK_ALL);
++        return true;
+     }
+ 
+     if (tgsm && !hlsl_is_numeric_type(resource_type))
+diff --color -ru a/libs/vkd3d/libs/vkd3d-shader/tpf.c b/libs/vkd3d/libs/vkd3d-shader/tpf.c
+--- a/libs/vkd3d/libs/vkd3d-shader/tpf.c	2026-11-11 22:52:46
++++ b/libs/vkd3d/libs/vkd3d-shader/tpf.c	2026-11-11 22:52:46
+@@ -4351,6 +4351,7 @@
+         case VSIR_OP_SINCOS:
+         case VSIR_OP_SQRT:
+         case VSIR_OP_STORE_RAW:
++        case VSIR_OP_STORE_STRUCTURED:
+         case VSIR_OP_STORE_UAV_TYPED:
+         case VSIR_OP_SWITCH:
+         case VSIR_OP_UDIV:

@@ -63,7 +63,12 @@ fi
 # Wine's own headers are only needed to build Winelib apps.
 rm -rf "$DIST/include"
 
-tar -C build/dist -cJf "build/$ID.tar.xz" "$ID"
-(cd build && shasum -a 256 "$ID.tar.xz" > "$ID.tar.xz.sha256")
+# Written aside and moved into place, so an interrupted run (Ctrl+C) leaves
+# the last archive and its checksum as they were, not a truncated archive
+# beside a checksum that still looks right.
+tar -C build/dist -cJf "build/$ID.tar.xz.partial" "$ID"
+(cd build && shasum -a 256 "$ID.tar.xz.partial" | sed 's/\.partial$//' > "$ID.tar.xz.sha256.partial")
+mv "build/$ID.tar.xz.partial" "build/$ID.tar.xz"
+mv "build/$ID.tar.xz.sha256.partial" "build/$ID.tar.xz.sha256"
 cat "build/$ID.tar.xz.sha256"
 du -h "build/$ID.tar.xz" | cut -f1

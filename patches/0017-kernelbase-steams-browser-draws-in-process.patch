@@ -1,6 +1,6 @@
---- a/dlls/kernelbase/process.c	2026-10-29 19:49:24
-+++ b/dlls/kernelbase/process.c	2026-10-29 20:01:08
-@@ -497,6 +497,39 @@
+--- a/dlls/kernelbase/process.c
++++ b/dlls/kernelbase/process.c
+@@ -497,6 +497,126 @@
      RtlFreeHeap( GetProcessHeap(), 0, cur_dirW );
      RtlFreeUnicodeString( &desktopW );
      RtlFreeUnicodeString( &titleW );
@@ -37,10 +37,97 @@
 +        lstrcatW( ret, options[i] );
 +    }
 +    TRACE( "Steam's browser: %s\n", debugstr_w(ret) );
++    return ret;
++}
++
++/* Refract (patches/0017): Steam itself, started by anything other than
++ * Refract (LuaTools, SteamTools, a steam:// link, Steam's own restart after
++ * an update), gets Steam's option -cef-disable-gpu, without which its
++ * browser crash-loops under Wine and its window never appears; Refract adds
++ * it to its own launches. Only Steam's own steam.exe (steamclient.dll beside
++ * it), only when the option isn't there yet (as a whole word), and right
++ * after the program, so the arguments after it keep their meaning
++ * ("-- steam://...", "-applaunch <id> <the game's arguments>"). A command
++ * line that doesn't start with the program gets it first.
++ * (docs/design/steam-windows-registration.md section 5.) */
++static BOOL steam_has_word( const WCHAR *cmdline, const WCHAR *word )
++{
++    size_t len = lstrlenW( word );
++    const WCHAR *p = cmdline;
++
++    while ((p = wcsstr( p, word )))
++    {
++        BOOL starts = p == cmdline || p[-1] == ' ' || p[-1] == '\t' || p[-1] == '"';
++        BOOL ends = !p[len] || p[len] == ' ' || p[len] == '\t' || p[len] == '"';
++
++        if (starts && ends) return TRUE;
++        p += len;
++    }
++    return FALSE;
++}
++
++/* Whether the word cmdline[0..len) names steam.exe (or steam), quotes aside. */
++static BOOL steam_names_steam( const WCHAR *word, size_t len )
++{
++    static const WCHAR exe[] = L"steam.exe", bare[] = L"steam";
++    size_t n;
++
++    if (len && word[0] == '"') { word++; len--; }
++    if (len && word[len - 1] == '"') len--;
++    for (n = len; n && word[n - 1] != '\\' && word[n - 1] != '/'; n--) ;
++    word += n;
++    len -= n;
++    return (len == ARRAY_SIZE(exe) - 1 && !wcsnicmp( word, exe, len )) ||
++           (len == ARRAY_SIZE(bare) - 1 && !wcsnicmp( word, bare, len ));
++}
++
++static WCHAR *steam_cmdline( const WCHAR *app_name, const WCHAR *cmdline )
++{
++    static const WCHAR exe[] = L"steam.exe", dll[] = L"steamclient.dll", option[] = L"-cef-disable-gpu";
++    size_t name_len = lstrlenW( app_name ), exe_len = ARRAY_SIZE(exe) - 1, dir_len, skip, len;
++    const WCHAR *p;
++    WCHAR *beside, *ret;
++    DWORD attr;
++
++    if (name_len < exe_len || wcsicmp( app_name + name_len - exe_len, exe )) return NULL;
++    if (name_len > exe_len && app_name[name_len - exe_len - 1] != '\\' && app_name[name_len - exe_len - 1] != '/')
++        return NULL;
++    if (steam_has_word( cmdline, option )) return NULL;
++
++    /* Steam's own steam.exe: its steamclient.dll is beside it. */
++    dir_len = name_len - exe_len;
++    if (!(beside = RtlAllocateHeap( GetProcessHeap(), 0, (dir_len + ARRAY_SIZE(dll)) * sizeof(WCHAR) ))) return NULL;
++    memcpy( beside, app_name, dir_len * sizeof(WCHAR) );
++    lstrcpyW( beside + dir_len, dll );
++    attr = GetFileAttributesW( beside );
++    RtlFreeHeap( GetProcessHeap(), 0, beside );
++    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) return NULL;
++
++    /* After the program (its first word, quoted or not), if it names Steam. */
++    p = cmdline;
++    while (*p == ' ' || *p == '\t') p++;
++    if (*p == '"')
++    {
++        p++;
++        while (*p && *p != '"') p++;
++        if (*p) p++;
++    }
++    while (*p && *p != ' ' && *p != '\t') p++;
++    skip = steam_names_steam( cmdline, p - cmdline ) ? p - cmdline : 0;
++
++    len = lstrlenW( cmdline ) + ARRAY_SIZE(option) + 1;
++    if (!(ret = RtlAllocateHeap( GetProcessHeap(), 0, len * sizeof(WCHAR) ))) return NULL;
++    memcpy( ret, cmdline, skip * sizeof(WCHAR) );
++    ret[skip] = 0;
++    if (skip) lstrcatW( ret, L" " );
++    lstrcatW( ret, option );
++    if (!skip && *cmdline) lstrcatW( ret, L" " );
++    lstrcatW( ret, cmdline + skip );
++    TRACE( "Steam: %s\n", debugstr_w(ret) );
      return ret;
  }
  
-@@ -545,6 +578,17 @@
+@@ -545,6 +665,18 @@
          app_name = name;
      }
  
@@ -48,6 +135,7 @@
 +    {
 +        WCHAR *steam = steamwebhelper_cmdline( app_name, tidy_cmdline );
 +
++        if (!steam) steam = steam_cmdline( app_name, tidy_cmdline );
 +        if (steam)
 +        {
 +            if (tidy_cmdline != cmd_line) RtlFreeHeap( GetProcessHeap(), 0, tidy_cmdline );

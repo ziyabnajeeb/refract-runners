@@ -1,0 +1,171 @@
+Subject: kernelbase: OfferVirtualMemory, ReclaimVirtualMemory, SetProcessValidCallTargets
+
+Windows 8.1+ exports these from kernelbase (and the first two from
+kernel32, with QueryUnbiasedInterruptTimePrecise); Wine had them as
+commented-out stubs, so a program importing one didn't start and one
+looking it up got nothing.
+
+- OfferVirtualMemory / ReclaimVirtualMemory: Windows may discard offered
+  pages; Wine never does, which the contract allows, so both check their
+  arguments as Windows does (page-aligned, committed, a valid priority)
+  and Reclaim reports the contents intact (ERROR_SUCCESS).
+- SetProcessValidCallTargets: Wine doesn't enforce Control Flow Guard, so
+  every target is valid; each entry is marked CFG_CALL_TARGET_PROCESSED.
+- kernel32 forwards OfferVirtualMemory, ReclaimVirtualMemory and
+  QueryUnbiasedInterruptTimePrecise to kernelbase, as Windows' does.
+
+Checked with runners/tests/os-parity.c.
+
+diff --color -ru a/dlls/kernel32/kernel32.spec b/dlls/kernel32/kernel32.spec
+--- a/dlls/kernel32/kernel32.spec	2026-11-11 22:47:17
++++ b/dlls/kernel32/kernel32.spec	2026-11-11 22:48:41
+@@ -1144,6 +1144,7 @@
+ @ stub NotifyNLSUserCache
+ # @ stub NotifyUILanguageChange
+ # @ stub NumaVirtualQueryNode
++@ stdcall -import OfferVirtualMemory(ptr long long)
+ @ stdcall OpenConsoleW(wstr long long long)
+ @ stub OpenDataFile
+ @ stdcall -import OpenEventA(long long str)
+@@ -1214,6 +1215,7 @@
+ @ stdcall -import QueryThreadpoolStackInformation(ptr ptr)
+ @ stdcall -arch=win64 QueryUmsThreadInformation(ptr long ptr long ptr)
+ @ stdcall -import QueryUnbiasedInterruptTime(ptr)
++@ stdcall -import QueryUnbiasedInterruptTimePrecise(ptr)
+ @ stub QueryWin31IniFilesMappedToRegistry
+ @ stdcall -import QueueUserAPC(ptr long long)
+ @ stdcall -import QueueUserAPC2(ptr long long long)
+@@ -1237,6 +1239,7 @@
+ @ stdcall -import ReadFileScatter(long ptr long ptr ptr)
+ @ stdcall -import ReadProcessMemory(long ptr ptr long ptr)
+ # @ stub ReadThreadProfilingData
++@ stdcall -import ReclaimVirtualMemory(ptr long)
+ @ stdcall -private -import RegCloseKey(long)
+ @ stdcall -private -import RegCreateKeyExA(long str long ptr long long ptr ptr ptr)
+ @ stdcall -private -import RegCreateKeyExW(long wstr long ptr long long ptr ptr ptr)
+diff --color -ru a/dlls/kernelbase/kernelbase.spec b/dlls/kernelbase/kernelbase.spec
+--- a/dlls/kernelbase/kernelbase.spec	2026-11-11 22:47:17
++++ b/dlls/kernelbase/kernelbase.spec	2026-11-11 22:47:36
+@@ -1022,7 +1022,7 @@
+ @ stdcall ObjectDeleteAuditAlarmW(wstr ptr long)
+ @ stdcall ObjectOpenAuditAlarmW(wstr ptr wstr wstr ptr long long long ptr long long ptr)
+ @ stdcall ObjectPrivilegeAuditAlarmW(wstr ptr long long ptr long)
+-# @ stub OfferVirtualMemory
++@ stdcall OfferVirtualMemory(ptr long long)
+ @ stdcall OpenEventA(long long str)
+ @ stdcall OpenEventW(long long wstr)
+ @ stdcall OpenFileById(long ptr long long ptr long)
+@@ -1297,7 +1297,7 @@
+ @ stdcall ReadProcessMemory(long ptr ptr long ptr)
+ # @ stub ReadStateAtomValue
+ # @ stub ReadStateContainerValue
+-# @ stub ReclaimVirtualMemory
++@ stdcall ReclaimVirtualMemory(ptr long)
+ # @ stub RefreshPolicyExInternal
+ # @ stub RefreshPolicyInternal
+ @ stdcall RegCloseKey(long)
+@@ -1510,7 +1510,7 @@
+ @ stdcall SetProcessPreferredUILanguages(long ptr ptr)
+ @ stdcall SetProcessPriorityBoost(long long)
+ @ stdcall SetProcessShutdownParameters(long long)
+-# @ stub SetProcessValidCallTargets
++@ stdcall SetProcessValidCallTargets(long ptr long long ptr)
+ @ stdcall SetProcessWorkingSetSizeEx(long long long long)
+ # @ stub SetProtectedPolicy
+ # @ stub SetRoamingLastObservedChangeTime
+diff --color -ru a/dlls/kernelbase/memory.c b/dlls/kernelbase/memory.c
+--- a/dlls/kernelbase/memory.c	2026-11-11 22:47:17
++++ b/dlls/kernelbase/memory.c	2026-11-11 22:47:54
+@@ -118,6 +118,92 @@
+ }
+ 
+ 
++/* Contents of offered memory may be discarded by the system; Wine never
++ * discards them, which the contract allows, so offering and reclaiming only
++ * check their arguments as Windows does. */
++enum offer_priority
++{
++    VMOFFER_PRIORITY_VERY_LOW = 1,
++    VMOFFER_PRIORITY_LOW,
++    VMOFFER_PRIORITY_BELOW_NORMAL,
++    VMOFFER_PRIORITY_NORMAL,
++};
++
++static DWORD check_committed_range( void *addr, SIZE_T size )
++{
++    MEMORY_BASIC_INFORMATION info;
++    char *p = addr, *end = (char *)addr + size;
++    SYSTEM_INFO si;
++    SIZE_T page_size;
++
++    GetSystemInfo( &si );
++    page_size = si.dwPageSize;
++    if (!addr || !size || ((ULONG_PTR)addr & (page_size - 1)) || (size & (page_size - 1)))
++        return ERROR_INVALID_PARAMETER;
++    while (p < end)
++    {
++        if (!VirtualQuery( p, &info, sizeof(info) ) || info.State != MEM_COMMIT)
++            return ERROR_INVALID_PARAMETER;
++        p = (char *)info.BaseAddress + info.RegionSize;
++    }
++    return ERROR_SUCCESS;
++}
++
++/***********************************************************************
++ *             OfferVirtualMemory   (kernelbase.@)
++ */
++DWORD WINAPI OfferVirtualMemory( void *addr, SIZE_T size, DWORD priority )
++{
++    TRACE( "%p %#Ix %lu\n", addr, size, priority );
++
++    if (priority < VMOFFER_PRIORITY_VERY_LOW || priority > VMOFFER_PRIORITY_NORMAL)
++        return ERROR_INVALID_PARAMETER;
++    return check_committed_range( addr, size );
++}
++
++
++/***********************************************************************
++ *             ReclaimVirtualMemory   (kernelbase.@)
++ */
++DWORD WINAPI ReclaimVirtualMemory( const void *addr, SIZE_T size )
++{
++    TRACE( "%p %#Ix\n", addr, size );
++
++    /* ERROR_SUCCESS: the contents are intact (they always are). */
++    return check_committed_range( (void *)addr, size );
++}
++
++
++/* CFG_CALL_TARGET_INFO; Wine doesn't enforce Control Flow Guard, so every
++ * call target is valid already. */
++struct cfg_call_target_info
++{
++    ULONG_PTR Offset;
++    ULONG_PTR Flags;
++};
++#define CFG_CALL_TARGET_PROCESSED 0x2
++
++/***********************************************************************
++ *             SetProcessValidCallTargets   (kernelbase.@)
++ */
++BOOL WINAPI SetProcessValidCallTargets( HANDLE process, void *addr, SIZE_T size, ULONG count,
++                                        struct cfg_call_target_info *infos )
++{
++    ULONG i;
++
++    TRACE( "%p %p %#Ix %lu %p\n", process, addr, size, count, infos );
++
++    if (!addr || !size || (count && !infos))
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    for (i = 0; i < count; i++)
++        infos[i].Flags |= CFG_CALL_TARGET_PROCESSED;
++    return TRUE;
++}
++
++
+ /***********************************************************************
+  *             FlushViewOfFile   (kernelbase.@)
+  */

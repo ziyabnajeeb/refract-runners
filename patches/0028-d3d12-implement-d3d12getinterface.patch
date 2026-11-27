@@ -1,0 +1,303 @@
+Subject: d3d12: Implement D3D12GetInterface
+
+Programs built with the D3D12 Agility SDK call D3D12GetInterface to get
+ID3D12SDKConfiguration (to pick an SDK version) or, through
+ID3D12SDKConfiguration1, an ID3D12DeviceFactory that creates devices for a
+given SDK version. Wine's d3d12.dll didn't export it: a program importing
+it statically didn't start, and one looking it up got nothing and, for
+some, quit.
+
+D3D12GetInterface now returns the process's SDK configuration (any version
+is accepted: Wine's d3d12 is the implementation either way) and the debug
+class (as D3D12GetDebugInterface does). The device factory's CreateDevice
+is D3D12CreateDevice, GetConfigurationInterface is D3D12GetInterface, and
+EnableExperimentalFeatures is D3D12EnableExperimentalFeatures. The two
+interfaces are added to d3d12.idl (GUIDs and layouts as in the Agility SDK
+headers).
+
+Checked with runners/tests/d3d12/d3d12-device.cpp ("agility-*").
+
+diff --color -ru a/dlls/d3d12/d3d12.spec b/dlls/d3d12/d3d12.spec
+--- a/dlls/d3d12/d3d12.spec	2026-11-11 22:41:07
++++ b/dlls/d3d12/d3d12.spec	2026-11-11 22:42:08
+@@ -7,5 +7,6 @@
+ @ stdcall D3D12CreateRootSignatureDeserializer(ptr long ptr ptr)
+ @ stdcall D3D12CreateVersionedRootSignatureDeserializer(ptr long ptr ptr)
+ @ stdcall D3D12EnableExperimentalFeatures(long ptr ptr ptr)
++@ stdcall D3D12GetInterface(ptr ptr ptr)
+ @ stdcall D3D12SerializeRootSignature(ptr long ptr ptr)
+ @ stdcall D3D12SerializeVersionedRootSignature(ptr ptr ptr)
+diff --color -ru a/dlls/d3d12/d3d12_main.c b/dlls/d3d12/d3d12_main.c
+--- a/dlls/d3d12/d3d12_main.c	2026-11-11 22:41:07
++++ b/dlls/d3d12/d3d12_main.c	2026-11-11 22:42:08
+@@ -406,3 +406,221 @@
+ 
+     return vkd3d_serialize_versioned_root_signature(desc, blob, error_blob);
+ }
++
++/* D3D12GetInterface and the Agility SDK interfaces. Programs built with the
++ * D3D12 Agility SDK pick an SDK version through ID3D12SDKConfiguration, or
++ * create devices through an ID3D12DeviceFactory for one. Wine's d3d12 is the
++ * implementation whatever version is asked for, so the version is accepted
++ * and devices come from D3D12CreateDevice. */
++struct d3d12_device_factory
++{
++    ID3D12DeviceFactory ID3D12DeviceFactory_iface;
++    LONG refcount;
++    D3D12_DEVICE_FACTORY_FLAGS flags;
++};
++
++static HRESULT d3d12_get_interface(REFCLSID clsid, REFIID iid, void **out);
++
++static inline struct d3d12_device_factory *impl_from_ID3D12DeviceFactory(ID3D12DeviceFactory *iface)
++{
++    return CONTAINING_RECORD(iface, struct d3d12_device_factory, ID3D12DeviceFactory_iface);
++}
++
++static HRESULT STDMETHODCALLTYPE d3d12_device_factory_QueryInterface(ID3D12DeviceFactory *iface,
++        REFIID iid, void **out)
++{
++    TRACE("iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out);
++
++    if (IsEqualGUID(iid, &IID_ID3D12DeviceFactory) || IsEqualGUID(iid, &IID_IUnknown))
++    {
++        ID3D12DeviceFactory_AddRef(iface);
++        *out = iface;
++        return S_OK;
++    }
++
++    WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG STDMETHODCALLTYPE d3d12_device_factory_AddRef(ID3D12DeviceFactory *iface)
++{
++    struct d3d12_device_factory *factory = impl_from_ID3D12DeviceFactory(iface);
++    ULONG refcount = InterlockedIncrement(&factory->refcount);
++
++    TRACE("%p increasing refcount to %lu.\n", factory, refcount);
++    return refcount;
++}
++
++static ULONG STDMETHODCALLTYPE d3d12_device_factory_Release(ID3D12DeviceFactory *iface)
++{
++    struct d3d12_device_factory *factory = impl_from_ID3D12DeviceFactory(iface);
++    ULONG refcount = InterlockedDecrement(&factory->refcount);
++
++    TRACE("%p decreasing refcount to %lu.\n", factory, refcount);
++    if (!refcount)
++        free(factory);
++    return refcount;
++}
++
++static HRESULT STDMETHODCALLTYPE d3d12_device_factory_InitializeFromGlobalState(ID3D12DeviceFactory *iface)
++{
++    TRACE("iface %p.\n", iface);
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE d3d12_device_factory_ApplyToGlobalState(ID3D12DeviceFactory *iface)
++{
++    TRACE("iface %p.\n", iface);
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE d3d12_device_factory_SetFlags(ID3D12DeviceFactory *iface,
++        D3D12_DEVICE_FACTORY_FLAGS flags)
++{
++    struct d3d12_device_factory *factory = impl_from_ID3D12DeviceFactory(iface);
++
++    TRACE("iface %p, flags %#x.\n", iface, flags);
++    factory->flags = flags;
++    return S_OK;
++}
++
++static D3D12_DEVICE_FACTORY_FLAGS STDMETHODCALLTYPE d3d12_device_factory_GetFlags(ID3D12DeviceFactory *iface)
++{
++    struct d3d12_device_factory *factory = impl_from_ID3D12DeviceFactory(iface);
++
++    TRACE("iface %p.\n", iface);
++    return factory->flags;
++}
++
++static HRESULT STDMETHODCALLTYPE d3d12_device_factory_GetConfigurationInterface(ID3D12DeviceFactory *iface,
++        REFCLSID clsid, REFIID iid, void **out)
++{
++    TRACE("iface %p, clsid %s, iid %s, out %p.\n", iface, debugstr_guid(clsid), debugstr_guid(iid), out);
++    return d3d12_get_interface(clsid, iid, out);
++}
++
++static HRESULT STDMETHODCALLTYPE d3d12_device_factory_EnableExperimentalFeatures(ID3D12DeviceFactory *iface,
++        UINT feature_count, const IID *iids, void *configurations, UINT *configuration_sizes)
++{
++    TRACE("iface %p, feature_count %u.\n", iface, feature_count);
++    return D3D12EnableExperimentalFeatures(feature_count, iids, configurations, configuration_sizes);
++}
++
++static HRESULT STDMETHODCALLTYPE d3d12_device_factory_CreateDevice(ID3D12DeviceFactory *iface,
++        IUnknown *adapter, D3D_FEATURE_LEVEL feature_level, REFIID iid, void **device)
++{
++    TRACE("iface %p, adapter %p, feature_level %#x, iid %s, device %p.\n",
++            iface, adapter, feature_level, debugstr_guid(iid), device);
++    return D3D12CreateDevice(adapter, feature_level, iid, device);
++}
++
++static const struct ID3D12DeviceFactoryVtbl d3d12_device_factory_vtbl =
++{
++    d3d12_device_factory_QueryInterface,
++    d3d12_device_factory_AddRef,
++    d3d12_device_factory_Release,
++    d3d12_device_factory_InitializeFromGlobalState,
++    d3d12_device_factory_ApplyToGlobalState,
++    d3d12_device_factory_SetFlags,
++    d3d12_device_factory_GetFlags,
++    d3d12_device_factory_GetConfigurationInterface,
++    d3d12_device_factory_EnableExperimentalFeatures,
++    d3d12_device_factory_CreateDevice,
++};
++
++static HRESULT d3d12_device_factory_create(REFIID iid, void **out)
++{
++    struct d3d12_device_factory *factory;
++    HRESULT hr;
++
++    if (!(factory = calloc(1, sizeof(*factory))))
++        return E_OUTOFMEMORY;
++    factory->ID3D12DeviceFactory_iface.lpVtbl = &d3d12_device_factory_vtbl;
++    factory->refcount = 1;
++    hr = ID3D12DeviceFactory_QueryInterface(&factory->ID3D12DeviceFactory_iface, iid, out);
++    ID3D12DeviceFactory_Release(&factory->ID3D12DeviceFactory_iface);
++    return hr;
++}
++
++/* One per process, like Windows': SetSDKVersion is global state. */
++static HRESULT STDMETHODCALLTYPE d3d12_sdk_configuration_QueryInterface(ID3D12SDKConfiguration1 *iface,
++        REFIID iid, void **out)
++{
++    TRACE("iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out);
++
++    if (IsEqualGUID(iid, &IID_ID3D12SDKConfiguration1) || IsEqualGUID(iid, &IID_ID3D12SDKConfiguration)
++            || IsEqualGUID(iid, &IID_IUnknown))
++    {
++        *out = iface;
++        return S_OK;
++    }
++
++    WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG STDMETHODCALLTYPE d3d12_sdk_configuration_AddRef(ID3D12SDKConfiguration1 *iface)
++{
++    return 2;
++}
++
++static ULONG STDMETHODCALLTYPE d3d12_sdk_configuration_Release(ID3D12SDKConfiguration1 *iface)
++{
++    return 1;
++}
++
++static HRESULT STDMETHODCALLTYPE d3d12_sdk_configuration_SetSDKVersion(ID3D12SDKConfiguration1 *iface,
++        UINT version, const char *path)
++{
++    TRACE("iface %p, version %u, path %s.\n", iface, version, debugstr_a(path));
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE d3d12_sdk_configuration_CreateDeviceFactory(ID3D12SDKConfiguration1 *iface,
++        UINT version, const char *path, REFIID iid, void **out)
++{
++    TRACE("iface %p, version %u, path %s, iid %s, out %p.\n",
++            iface, version, debugstr_a(path), debugstr_guid(iid), out);
++    return d3d12_device_factory_create(iid, out);
++}
++
++static void STDMETHODCALLTYPE d3d12_sdk_configuration_FreeUnusedSDKs(ID3D12SDKConfiguration1 *iface)
++{
++    TRACE("iface %p.\n", iface);
++}
++
++static const struct ID3D12SDKConfiguration1Vtbl d3d12_sdk_configuration_vtbl =
++{
++    d3d12_sdk_configuration_QueryInterface,
++    d3d12_sdk_configuration_AddRef,
++    d3d12_sdk_configuration_Release,
++    d3d12_sdk_configuration_SetSDKVersion,
++    d3d12_sdk_configuration_CreateDeviceFactory,
++    d3d12_sdk_configuration_FreeUnusedSDKs,
++};
++
++static ID3D12SDKConfiguration1 d3d12_sdk_configuration = { &d3d12_sdk_configuration_vtbl };
++
++static HRESULT d3d12_get_interface(REFCLSID clsid, REFIID iid, void **out)
++{
++    if (!out)
++        return E_POINTER;
++    *out = NULL;
++
++    if (IsEqualGUID(clsid, &CLSID_D3D12SDKConfiguration))
++        return ID3D12SDKConfiguration1_QueryInterface(&d3d12_sdk_configuration, iid, out);
++    if (IsEqualGUID(clsid, &CLSID_D3D12Debug))
++        return D3D12GetDebugInterface(iid, out);
++
++    WARN("Unsupported class %s, returning E_NOINTERFACE.\n", debugstr_guid(clsid));
++    return E_NOINTERFACE;
++}
++
++HRESULT WINAPI D3D12GetInterface(REFCLSID clsid, REFIID iid, void **out)
++{
++    TRACE("clsid %s, iid %s, out %p.\n", debugstr_guid(clsid), debugstr_guid(iid), out);
++
++    return d3d12_get_interface(clsid, iid, out);
++}
+diff --color -ru a/include/d3d12.idl b/include/d3d12.idl
+--- a/include/d3d12.idl	2026-11-11 22:41:07
++++ b/include/d3d12.idl	2026-11-11 22:42:08
+@@ -5038,6 +5038,45 @@
+     HRESULT SetSDKVersion(UINT version, const char *path);
+ }
+ 
++typedef enum D3D12_DEVICE_FACTORY_FLAGS
++{
++    D3D12_DEVICE_FACTORY_FLAG_NONE = 0x0,
++    D3D12_DEVICE_FACTORY_FLAG_ALLOW_RETURNING_EXISTING_DEVICE = 0x1,
++    D3D12_DEVICE_FACTORY_FLAG_ALLOW_RETURNING_INCOMPATIBLE_EXISTING_DEVICE = 0x2,
++    D3D12_DEVICE_FACTORY_FLAG_DISALLOW_STORING_NEW_DEVICE_AS_SINGLETON = 0x4,
++} D3D12_DEVICE_FACTORY_FLAGS;
++cpp_quote("DEFINE_ENUM_FLAG_OPERATORS(D3D12_DEVICE_FACTORY_FLAGS);")
++
++[
++    uuid(61f307d3-d34e-4e7c-8374-3ba4de23cccb),
++    object,
++    local,
++    pointer_default(unique)
++]
++interface ID3D12DeviceFactory : IUnknown
++{
++    HRESULT InitializeFromGlobalState();
++    HRESULT ApplyToGlobalState();
++    HRESULT SetFlags(D3D12_DEVICE_FACTORY_FLAGS flags);
++    D3D12_DEVICE_FACTORY_FLAGS GetFlags();
++    HRESULT GetConfigurationInterface(REFCLSID clsid, REFIID iid, void **ppv);
++    HRESULT EnableExperimentalFeatures(UINT num_features, const IID *iids,
++            void *configuration_structs, UINT *configuration_struct_sizes);
++    HRESULT CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVEL feature_level, REFIID riid, void **device);
++}
++
++[
++    uuid(8aaf9303-ad25-48b9-9a57-d9c37e009d9f),
++    object,
++    local,
++    pointer_default(unique)
++]
++interface ID3D12SDKConfiguration1 : ID3D12SDKConfiguration
++{
++    HRESULT CreateDeviceFactory(UINT sdk_version, const char *sdk_path, REFIID riid, void **ppv);
++    void FreeUnusedSDKs();
++}
++
+ typedef enum D3D12_AXIS_SHADING_RATE
+ {
+     D3D12_AXIS_SHADING_RATE_1X = 0x0,

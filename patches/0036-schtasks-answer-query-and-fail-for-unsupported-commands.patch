@@ -1,0 +1,128 @@
+Subject: schtasks: Answer /query /tn, and fail for commands it doesn't support
+
+schtasks.exe returned 0 for every command it doesn't implement, /query
+included, so "does this task exist?" (`schtasks /query /tn <name>`) was
+always yes. /query /tn now looks the task up: exit 0 and its name when it
+exists, exit 1 and Windows' "ERROR: The system cannot find the file
+specified." when not. schtasks alone and /query without /tn list the
+root folder's tasks and exit 0, as on Windows (simplified: name and status;
+Wine's own test, programs/schtasks/tests/schtasks.c:223, expects exit 0).
+Other unsupported commands return 1 instead of 0.
+
+Checked with runners/tests/honest-tools.c and Wine's programs/schtasks/tests.
+Upstream candidate.
+
+--- a/programs/schtasks/schtasks.c
++++ b/programs/schtasks/schtasks.c
+@@ -20,6 +20,8 @@
+ 
+ #include "initguid.h"
+ #include "taskschd.h"
++
++#include <stdio.h>
+ 
+ #include "wine/debug.h"
+ 
+@@ -334,7 +336,80 @@
+ 
+     return 0;
+ }
++
++/* schtasks, and schtasks /query without /tn: the root folder's tasks, as Windows lists them
++ * (simplified: name and status; no next run time). Exit 0, 1 if the service can't be read. */
++static int list_tasks(void)
++{
++    IRegisteredTaskCollection *tasks;
++    ITaskFolder *root;
++    LONG count = 0, i;
++    HRESULT hres;
++
++    if (!(root = get_tasks_root_folder()))
++        return 1;
++    hres = ITaskFolder_GetTasks(root, TASK_ENUM_HIDDEN, &tasks);
++    ITaskFolder_Release(root);
++    if (FAILED(hres)) {
++        FIXME("GetTasks failed: %08lx\n", hres);
++        return 1;
++    }
++    printf("\nFolder: \\\n%-40s %-22s %s\n", "TaskName", "Next Run Time", "Status");
++    printf("======================================== ====================== ===============\n");
++    IRegisteredTaskCollection_get_Count(tasks, &count);
++    for (i = 1; i <= count; i++) {
++        IRegisteredTask *task;
++        TASK_STATE state = TASK_STATE_UNKNOWN;
++        VARIANT index;
++        BSTR name;
+ 
++        V_VT(&index) = VT_I4;
++        V_I4(&index) = i;
++        if (FAILED(IRegisteredTaskCollection_get_Item(tasks, index, &task)))
++            continue;
++        if (SUCCEEDED(IRegisteredTask_get_Name(task, &name))) {
++            IRegisteredTask_get_State(task, &state);
++            printf("%-40ls %-22s %s\n", name, "N/A", state == TASK_STATE_DISABLED ? "Disabled" : "Ready");
++            SysFreeString(name);
++        }
++        IRegisteredTask_Release(task);
++    }
++    IRegisteredTaskCollection_Release(tasks);
++    return 0;
++}
++
++/* schtasks /query [/tn name] [other options]: with /tn, whether the task exists (exit 0 and its
++ * name, or exit 1 and Windows' message); without it, the task list. */
++static int query_command(int argc, WCHAR *argv[])
++{
++    const WCHAR *task_name = NULL;
++    IRegisteredTask *task;
++
++    while (argc) {
++        if (!wcsicmp(argv[0], L"/tn") && argc > 1) {
++            task_name = argv[1];
++            argc -= 2;
++            argv += 2;
++        } else {
++            FIXME("Unsupported query argument %s\n", debugstr_w(argv[0]));
++            argc--;
++            argv++;
++        }
++    }
++
++    if (!task_name)
++        return list_tasks();
++
++    task = get_registered_task(task_name);
++    if (!task) {
++        fprintf(stderr, "ERROR: The system cannot find the file specified.\n");
++        return 1;
++    }
++    IRegisteredTask_Release(task);
++    printf("%ls\n", task_name);
++    return 0;
++}
++
+ int __cdecl wmain(int argc, WCHAR *argv[])
+ {
+     int i, ret = 0;
+@@ -346,15 +421,19 @@
+     CoInitialize(NULL);
+ 
+     if (argc < 2)
+-        FIXME("Print current tasks state\n");
++        ret = list_tasks();
+     else if (!wcsicmp(argv[1], L"/change"))
+         ret = change_command(argc - 2, argv + 2);
+     else if (!wcsicmp(argv[1], L"/create"))
+         ret = create_command(argc - 2, argv + 2);
+     else if (!wcsicmp(argv[1], L"/delete"))
+         ret = delete_command(argc - 2, argv + 2);
+-    else
++    else if (!wcsicmp(argv[1], L"/query"))
++        ret = query_command(argc - 2, argv + 2);
++    else {
+         FIXME("Unsupported command %s\n", debugstr_w(argv[1]));
++        ret = 1;
++    }
+ 
+     CoUninitialize();
+     return ret;

@@ -1,0 +1,38 @@
+Subject: ntdll/msync: End the process when the wineserver is gone
+
+When the wineserver exits or is killed while a process lives on (a force
+quit that missed a child, a launcher whose children outlive it), msync's
+mach_msg to the server fails with MACH_SEND_INVALID_DEST. The wait returns
+STATUS_PENDING at once, the caller retries, and the process spins at full
+CPU, logging "Failed to send server register wait: 0x10000003" on every
+try: 13.6 GB of it from a Netmarble Launcher session (Solo Leveling,
+2026-11-26), which also kept the game from closing and flooded Refract.
+
+Wine ends a process that loses its server connection (server.c); this
+does the same for the two errors that mean the server's port is gone.
+Other failures keep the old behaviour.
+
+Upstream: msync is CrossOver's; report to CodeWeavers.
+
+--- a/dlls/ntdll/unix/msync.c	2026-11-26 03:28:25
++++ b/dlls/ntdll/unix/msync.c	2026-11-26 03:28:25
+@@ -250,7 +250,19 @@
+                      0, MACH_PORT_NULL, MACH_MSG_TIMEOUT_NONE, 0 );
+ 
+     if (mr != MACH_MSG_SUCCESS)
++    {
++        /* Refract (patches/0039): the wineserver is gone (it exited or was
++         * killed while this process lived on). Every wait fails at once and
++         * the caller retries, so the process spins and logs this line
++         * forever (13.6 GB, a stuck Netmarble session). Wine ends a process
++         * that loses its server; do the same. */
++        if (mr == MACH_SEND_INVALID_DEST || mr == MACH_SEND_INVALID_RIGHT)
++        {
++            ERR("wineserver is gone (%#x), ending the process\n", mr);
++            abort_process( 1 );
++        }
+         ERR("Failed to send server register wait: %#x\n", mr);
++    }
+ 
+     return mr;
+ }

@@ -1,0 +1,61 @@
+Subject: ntdll: Honour __COMPAT_LAYER RunAsAdmin, RunAsHighest and RunAsInvoker
+
+Windows' "Run as administrator" for a program can be set through the
+__COMPAT_LAYER environment variable: a space-separated list of layers, in
+which RunAsAdmin (and RunAsHighest, for an administrator) start the
+program elevated, and RunAsInvoker starts it without elevation even when
+its manifest asks for it. Wine decided elevation only from the manifest,
+so a launcher had no way to start a program elevated, as Windows' "Run as
+administrator" does, or to stop one from elevating.
+
+needs_elevation() now reads __COMPAT_LAYER first; without it, the manifest
+decides, as before. Child processes inherit the variable, as on Windows.
+
+Checked with runners/tests/elevation.c.
+
+diff --color -ru a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+--- a/dlls/ntdll/loader.c	2026-11-12 16:39:51
++++ b/dlls/ntdll/loader.c	2026-11-12 16:40:08
+@@ -4822,9 +4822,42 @@
+     }
+ }
+ 
++/* Windows' __COMPAT_LAYER: a space-separated list of layer names, of which
++ * RunAsAdmin and RunAsHighest ask for elevation and RunAsInvoker refuses it
++ * (even when the manifest asks). 1, 0, or -1 when it says nothing. */
++static int compat_layer_elevation(void)
++{
++    UNICODE_STRING name_str = RTL_CONSTANT_STRING( L"__COMPAT_LAYER" ), val_str;
++    WCHAR buffer[256], *p, *end;
++    int ret = -1;
++
++    val_str.Buffer = buffer;
++    val_str.Length = 0;
++    val_str.MaximumLength = sizeof(buffer) - sizeof(WCHAR);
++    if (RtlQueryEnvironmentVariable_U( NULL, &name_str, &val_str )) return -1;
++    buffer[val_str.Length / sizeof(WCHAR)] = 0;
++
++    for (p = buffer; *p; p = end)
++    {
++        while (*p == ' ') p++;
++        for (end = p; *end && *end != ' '; end++) ;
++        if (end - p == 10 && !wcsnicmp( p, L"RunAsAdmin", 10 )) ret = 1;
++        else if (end - p == 12 && !wcsnicmp( p, L"RunAsHighest", 12 )) ret = 1;
++        else if (end - p == 12 && !wcsnicmp( p, L"RunAsInvoker", 12 )) ret = 0;
++    }
++    return ret;
++}
++
+ static BOOL needs_elevation(void)
+ {
+     ACTIVATION_CONTEXT_RUN_LEVEL_INFORMATION run_level;
++    int layer = compat_layer_elevation();
++
++    if (layer != -1)
++    {
++        TRACE( "__COMPAT_LAYER %s elevation\n", layer ? "asks for" : "refuses" );
++        return layer;
++    }
+ 
+     if (!RtlQueryInformationActivationContext( 0, NULL, NULL, RunlevelInformationInActivationContext,
+                                                &run_level, sizeof(run_level), NULL ))

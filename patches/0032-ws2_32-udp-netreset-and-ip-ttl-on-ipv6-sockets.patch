@@ -1,0 +1,103 @@
+Subject: ws2_32: SIO_UDP_NETRESET, and IP_TTL on IPv6 sockets
+
+Two calls Windows accepts on a dual-stack UDP socket failed under Wine on
+macOS, and a program that needs them gives up on the socket. Forza Horizon
+5 (Steam) opens its Xbox Live socket (UDP 3074) as dual-stack IPv6, makes
+both, and on failure closes it and drops to offline mode silently, as
+reported by the fh5-d3dmetal-fix project.
+
+- SIO_UDP_NETRESET (_WSAIOW(IOC_VENDOR, 15)) wasn't known at all, so it
+  failed as unsupported. It is now accepted like SIO_UDP_CONNRESET, its
+  companion that Wine already completes as a no-op.
+- IP_TTL on an IPv6 socket: Wine passed it to setsockopt(IPPROTO_IP,
+  IP_TTL), which Linux allows there and macOS refuses. When an IPv6 socket
+  refuses it, the IPv6 hop limit (IPV6_UNICAST_HOPS) is set or read
+  instead.
+
+Checked with runners/tests/udp-dual-stack.c.
+
+diff --color -ru a/dlls/ntdll/unix/socket.c b/dlls/ntdll/unix/socket.c
+--- a/dlls/ntdll/unix/socket.c	2026-11-12 02:09:14
++++ b/dlls/ntdll/unix/socket.c	2026-11-12 02:09:14
+@@ -1594,6 +1594,19 @@
+ }
+ 
+ 
++static BOOL is_ipv6_socket( HANDLE handle )
++{
++    struct sockaddr_storage addr;
++    socklen_t len = sizeof(addr);
++    int fd, needs_close = FALSE, ret;
++
++    if (server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL )) return FALSE;
++    ret = getsockname( fd, (struct sockaddr *)&addr, &len );
++    if (needs_close) close( fd );
++    return !ret && addr.ss_family == AF_INET6;
++}
++
++
+ static int get_sock_type( HANDLE handle )
+ {
+     int sock_type;
+@@ -2324,11 +2337,23 @@
+         case IOCTL_AFD_WINE_SET_IP_TOS:
+             return do_setsockopt( handle, io, IPPROTO_IP, IP_TOS, in_buffer, in_size );
+ 
++        /* Windows takes IP_TTL on dual-stack IPv6 sockets, as Linux does;
++         * macOS refuses it there. Use the IPv6 hop limit for those. */
+         case IOCTL_AFD_WINE_GET_IP_TTL:
+-            return do_getsockopt( handle, io, IPPROTO_IP, IP_TTL, out_buffer, out_size );
++        {
++            NTSTATUS status = do_getsockopt( handle, io, IPPROTO_IP, IP_TTL, out_buffer, out_size );
++            if (status && is_ipv6_socket( handle ))
++                status = do_getsockopt( handle, io, IPPROTO_IPV6, IPV6_UNICAST_HOPS, out_buffer, out_size );
++            return status;
++        }
+ 
+         case IOCTL_AFD_WINE_SET_IP_TTL:
+-            return do_setsockopt( handle, io, IPPROTO_IP, IP_TTL, in_buffer, in_size );
++        {
++            NTSTATUS status = do_setsockopt( handle, io, IPPROTO_IP, IP_TTL, in_buffer, in_size );
++            if (status && is_ipv6_socket( handle ))
++                status = do_setsockopt( handle, io, IPPROTO_IPV6, IPV6_UNICAST_HOPS, in_buffer, in_size );
++            return status;
++        }
+ 
+ #ifdef IP_UNBLOCK_SOURCE
+         case IOCTL_AFD_WINE_SET_IP_UNBLOCK_SOURCE:
+diff --color -ru a/dlls/ws2_32/socket.c b/dlls/ws2_32/socket.c
+--- a/dlls/ws2_32/socket.c	2026-11-12 02:09:14
++++ b/dlls/ws2_32/socket.c	2026-11-12 02:09:14
+@@ -2242,6 +2242,7 @@
+         IOCTL_NAME(SIO_SET_QOS);
+         IOCTL_NAME(SIO_TRANSLATE_HANDLE);
+         IOCTL_NAME(SIO_UDP_CONNRESET);
++        IOCTL_NAME(SIO_UDP_NETRESET);
+     }
+ #undef IOCTL_NAME
+ 
+@@ -2678,11 +2679,12 @@
+     }
+ 
+     case SIO_UDP_CONNRESET:
++    case SIO_UDP_NETRESET:
+     {
+         NTSTATUS status = STATUS_SUCCESS;
+         DWORD ret;
+ 
+-        FIXME( "SIO_UDP_CONNRESET stub\n" );
++        FIXME( "%s stub\n", code == SIO_UDP_CONNRESET ? "SIO_UDP_CONNRESET" : "SIO_UDP_NETRESET" );
+         ret = server_ioctl_sock( s, IOCTL_AFD_WINE_COMPLETE_ASYNC, &status, sizeof(status),
+                                  NULL, 0, ret_size, overlapped, completion );
+         SetLastError( ret );
+diff --color -ru a/include/mswsock.h b/include/mswsock.h
+--- a/include/mswsock.h	2026-11-12 02:09:14
++++ b/include/mswsock.h	2026-11-12 02:09:14
+@@ -84,6 +84,7 @@
+ 
+ #ifndef USE_WS_PREFIX
+ #define SIO_UDP_CONNRESET               _WSAIOW(IOC_VENDOR, 12)
++#define SIO_UDP_NETRESET                _WSAIOW(IOC_VENDOR, 15)
+ #define SIO_SET_COMPATIBILITY_MODE      _WSAIOW(IOC_VENDOR, 300)
+ #define SIO_BASE_HANDLE                 _WSAIOR(IOC_WS2, 34)
+ #else

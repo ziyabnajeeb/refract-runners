@@ -1,0 +1,81 @@
+Subject: kernelbase: Chromium apps draw in process (Electron and CEF launchers)
+
+Patch 0017 makes Steam's browser (steamwebhelper.exe) draw in its own
+process, because Chromium's GPU process draws into the browser process's
+windows and Wine's Mac driver can't show that: the windows stay blank. Every
+Chromium-based app has the same problem: Netmarble Launcher (Electron) showed
+only its title bar, HoYoPlay (CEF) a white window (2026-11-25, r7). Started by
+hand with --in-process-gpu --disable-gpu --no-sandbox, both drew normally.
+
+A Chromium app's main process (no --type=) now gets those options too,
+recognised by Chromium's files beside the program: icudtl.dat with
+v8_context_snapshot.bin, libcef.dll or resources.pak. Options already on the
+command line aren't repeated. Applies on top of 0017.
+
+diff -ru a/dlls/kernelbase/process.c b/dlls/kernelbase/process.c
+--- a/dlls/kernelbase/process.c	2026-11-25 22:00:38
++++ b/dlls/kernelbase/process.c	2026-11-25 22:00:38
+@@ -533,6 +533,55 @@
+     return ret;
+ }
+ 
++/* Refract (patches/0038): any Chromium-based app (Electron, CEF: launchers such as Netmarble
++ * Launcher or HoYoPlay) has the problem patch 0017 solves for Steam's browser: its GPU process
++ * draws into the browser process's windows, which Wine's Mac driver can't show, so its windows
++ * stay blank. A Chromium app's main process (no --type=) gets the same options. Recognised by
++ * Chromium's files beside the program: icudtl.dat with v8_context_snapshot.bin, libcef.dll or
++ * resources.pak. */
++static BOOL chromium_file_beside( const WCHAR *app_name, size_t dir_len, const WCHAR *file )
++{
++    WCHAR *path;
++    DWORD attr;
++
++    if (!(path = RtlAllocateHeap( GetProcessHeap(), 0, (dir_len + lstrlenW( file ) + 1) * sizeof(WCHAR) )))
++        return FALSE;
++    memcpy( path, app_name, dir_len * sizeof(WCHAR) );
++    lstrcpyW( path + dir_len, file );
++    attr = GetFileAttributesW( path );
++    RtlFreeHeap( GetProcessHeap(), 0, path );
++    return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
++}
++
++static WCHAR *chromium_cmdline( const WCHAR *app_name, const WCHAR *cmdline )
++{
++    static const WCHAR *const options[] = { L"--in-process-gpu", L"--disable-gpu", L"--no-sandbox" };
++    size_t dir_len = lstrlenW( app_name ), len, i;
++    WCHAR *ret;
++
++    if (!cmdline || wcsstr( cmdline, L"--type=" )) return NULL;
++    while (dir_len && app_name[dir_len - 1] != '\\' && app_name[dir_len - 1] != '/') dir_len--;
++    if (!dir_len) return NULL;
++    if (!chromium_file_beside( app_name, dir_len, L"icudtl.dat" )) return NULL;
++    if (!chromium_file_beside( app_name, dir_len, L"v8_context_snapshot.bin" ) &&
++        !chromium_file_beside( app_name, dir_len, L"libcef.dll" ) &&
++        !chromium_file_beside( app_name, dir_len, L"resources.pak" ))
++        return NULL;
++
++    len = lstrlenW( cmdline ) + 1;
++    for (i = 0; i < ARRAY_SIZE(options); i++) len += lstrlenW( options[i] ) + 1;
++    if (!(ret = RtlAllocateHeap( GetProcessHeap(), 0, len * sizeof(WCHAR) ))) return NULL;
++    lstrcpyW( ret, cmdline );
++    for (i = 0; i < ARRAY_SIZE(options); i++)
++    {
++        if (wcsstr( cmdline, options[i] )) continue;
++        lstrcatW( ret, L" " );
++        lstrcatW( ret, options[i] );
++    }
++    TRACE( "Chromium app: %s\n", debugstr_w(ret) );
++    return ret;
++}
++
+ /* Refract (patches/0017): Steam itself, started by anything other than
+  * Refract (LuaTools, SteamTools, a steam:// link, Steam's own restart after
+  * an update), gets Steam's option -cef-disable-gpu, without which its
+@@ -670,6 +719,7 @@
+         WCHAR *steam = steamwebhelper_cmdline( app_name, tidy_cmdline );
+ 
+         if (!steam) steam = steam_cmdline( app_name, tidy_cmdline );
++        if (!steam) steam = chromium_cmdline( app_name, tidy_cmdline );
+         if (steam)
+         {
+             if (tidy_cmdline != cmd_line) RtlFreeHeap( GetProcessHeap(), 0, tidy_cmdline );

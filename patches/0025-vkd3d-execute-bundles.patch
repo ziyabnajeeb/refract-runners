@@ -1,0 +1,563 @@
+Subject: vkd3d: Execute bundles
+
+ExecuteBundle was a stub (FIXME "stub!"), so whatever a D3D12 program put
+in a bundle never ran on Wine's built-in Direct3D 12: draws and dispatches
+silently went missing (wine bug 51105, Diablo II: Resurrected's black
+screen, is this).
+
+A bundle now records the calls D3D12 allows in one (draws, dispatches,
+ExecuteIndirect, pipeline state, root signatures and arguments, topology,
+vertex/index buffers, blend factor, stencil ref), with copies of their
+array arguments, and ExecuteBundle makes the same calls on the direct list
+it runs in. So vkd3d's own state tracking and Vulkan encoding do the work,
+and state the bundle sets stays set in the parent afterwards, as D3D12
+specifies. A bundle's initial pipeline state (from Reset/CreateCommandList)
+is recorded as its first call; without one, the parent's isn't touched.
+Recordings are freed on Reset and Release.
+
+Checked with runners/tests/d3d12/d3d12-queues.cpp ("bundle-reused": a
+compute bundle executed from two submissions): before, every value read
+back was the clear pattern (the bundle never ran); see the DX12 test
+matrix for after.
+
+diff --color -ru a/libs/vkd3d/libs/vkd3d/command.c b/libs/vkd3d/libs/vkd3d/command.c
+diff --color -ru a/libs/vkd3d/libs/vkd3d/command.c b/libs/vkd3d/libs/vkd3d/command.c
+--- a/libs/vkd3d/libs/vkd3d/command.c	2026-11-11 21:37:03
++++ b/libs/vkd3d/libs/vkd3d/command.c	2026-11-11 22:07:32
+@@ -2513,6 +2513,8 @@
+     vkd3d_free(bindings->vk_uav_counter_views);
+ }
+ 
++static void d3d12_command_list_clear_bundle(struct d3d12_command_list *list);
++
+ static ULONG STDMETHODCALLTYPE d3d12_command_list_Release(ID3D12GraphicsCommandList6 *iface)
+ {
+     struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList6(iface);
+@@ -2533,6 +2535,9 @@
+         vkd3d_pipeline_bindings_cleanup(&list->pipeline_bindings[VKD3D_PIPELINE_BIND_POINT_COMPUTE]);
+         vkd3d_pipeline_bindings_cleanup(&list->pipeline_bindings[VKD3D_PIPELINE_BIND_POINT_GRAPHICS]);
+ 
++        d3d12_command_list_clear_bundle(list);
++        vkd3d_free(list->bundle_commands);
++
+         vkd3d_free(list);
+ 
+         d3d12_device_release(device);
+@@ -2599,6 +2604,102 @@
+     return list->type;
+ }
+ 
++/* Bundles. A bundle (D3D12_COMMAND_LIST_TYPE_BUNDLE) records the calls it
++ * is allowed to make, with their arguments, instead of encoding them into its
++ * own Vulkan command buffer (which is never submitted). ExecuteBundle then
++ * makes the same calls on the parent list, so state tracking and encoding are
++ * the ordinary paths, and state the bundle sets stays set in the parent
++ * afterwards, as in D3D12. */
++enum vkd3d_bundle_op
++{
++    VKD3D_BUNDLE_DRAW,
++    VKD3D_BUNDLE_DRAW_INDEXED,
++    VKD3D_BUNDLE_DISPATCH,
++    VKD3D_BUNDLE_TOPOLOGY,
++    VKD3D_BUNDLE_BLEND_FACTOR,
++    VKD3D_BUNDLE_STENCIL_REF,
++    VKD3D_BUNDLE_PIPELINE_STATE,
++    VKD3D_BUNDLE_COMPUTE_ROOT_SIGNATURE,
++    VKD3D_BUNDLE_GRAPHICS_ROOT_SIGNATURE,
++    VKD3D_BUNDLE_COMPUTE_TABLE,
++    VKD3D_BUNDLE_GRAPHICS_TABLE,
++    VKD3D_BUNDLE_COMPUTE_CONSTANT,
++    VKD3D_BUNDLE_GRAPHICS_CONSTANT,
++    VKD3D_BUNDLE_COMPUTE_CONSTANTS,
++    VKD3D_BUNDLE_GRAPHICS_CONSTANTS,
++    VKD3D_BUNDLE_COMPUTE_CBV,
++    VKD3D_BUNDLE_GRAPHICS_CBV,
++    VKD3D_BUNDLE_COMPUTE_SRV,
++    VKD3D_BUNDLE_GRAPHICS_SRV,
++    VKD3D_BUNDLE_COMPUTE_UAV,
++    VKD3D_BUNDLE_GRAPHICS_UAV,
++    VKD3D_BUNDLE_INDEX_BUFFER,
++    VKD3D_BUNDLE_VERTEX_BUFFERS,
++    VKD3D_BUNDLE_EXECUTE_INDIRECT,
++};
++
++struct vkd3d_bundle_command
++{
++    enum vkd3d_bundle_op op;
++    uint64_t args[6];
++    void *data;
++};
++
++static void d3d12_command_list_clear_bundle(struct d3d12_command_list *list)
++{
++    size_t i;
++
++    for (i = 0; i < list->bundle_command_count; ++i)
++        vkd3d_free(list->bundle_commands[i].data);
++    list->bundle_command_count = 0;
++}
++
++/* Records a call if `iface` is a bundle; false (nothing recorded) otherwise. */
++static bool d3d12_command_list_record(ID3D12GraphicsCommandList6 *iface, enum vkd3d_bundle_op op,
++        uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5,
++        const void *data, size_t size)
++{
++    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList6(iface);
++    struct vkd3d_bundle_command *command;
++
++    if (list->type != D3D12_COMMAND_LIST_TYPE_BUNDLE)
++        return false;
++    /* A bundle without an initial pipeline state doesn't reset the parent's. */
++    if (op == VKD3D_BUNDLE_PIPELINE_STATE && !a0)
++        return true;
++    if (!vkd3d_array_reserve((void **)&list->bundle_commands, &list->bundle_commands_capacity,
++            list->bundle_command_count + 1, sizeof(*list->bundle_commands)))
++    {
++        ERR("Failed to record bundle command %#x.\n", op);
++        list->is_valid = false;
++        return true;
++    }
++    command = &list->bundle_commands[list->bundle_command_count];
++    command->op = op;
++    command->args[0] = a0;
++    command->args[1] = a1;
++    command->args[2] = a2;
++    command->args[3] = a3;
++    command->args[4] = a4;
++    command->args[5] = a5;
++    command->data = NULL;
++    if (size)
++    {
++        if (!(command->data = vkd3d_malloc(size)))
++        {
++            ERR("Failed to record bundle command %#x.\n", op);
++            list->is_valid = false;
++            return true;
++        }
++        memcpy(command->data, data, size);
++    }
++    ++list->bundle_command_count;
++    return true;
++}
++
++static void d3d12_command_list_execute_bundle(struct d3d12_command_list *list,
++        struct d3d12_command_list *bundle);
++
+ static HRESULT STDMETHODCALLTYPE d3d12_command_list_Close(ID3D12GraphicsCommandList6 *iface)
+ {
+     struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList6(iface);
+@@ -2648,6 +2749,8 @@
+ {
+     ID3D12GraphicsCommandList6 *iface = &list->ID3D12GraphicsCommandList6_iface;
+ 
++    d3d12_command_list_clear_bundle(list);
++
+     memset(list->strides, 0, sizeof(list->strides));
+     list->primitive_topology = D3D_PRIMITIVE_TOPOLOGY_POINTLIST;
+ 
+@@ -3561,6 +3664,10 @@
+             iface, vertex_count_per_instance, instance_count,
+             start_vertex_location, start_instance_location);
+ 
++    if (d3d12_command_list_record(iface, VKD3D_BUNDLE_DRAW, vertex_count_per_instance, instance_count, start_vertex_location, start_instance_location, 0, 0,
++            NULL, 0))
++        return;
++
+     vk_procs = &list->device->vk_procs;
+ 
+     if (!d3d12_command_list_begin_render_pass(list))
+@@ -3585,6 +3692,10 @@
+             iface, index_count_per_instance, instance_count, start_vertex_location,
+             base_vertex_location, start_instance_location);
+ 
++    if (d3d12_command_list_record(iface, VKD3D_BUNDLE_DRAW_INDEXED, index_count_per_instance, instance_count, start_vertex_location, (uint32_t)base_vertex_location, start_instance_location, 0,
++            NULL, 0))
++        return;
++
+     if (!d3d12_command_list_begin_render_pass(list))
+     {
+         WARN("Failed to begin render pass, ignoring draw call.\n");
+@@ -3607,6 +3718,10 @@
+ 
+     TRACE("iface %p, x %u, y %u, z %u.\n", iface, x, y, z);
+ 
++    if (d3d12_command_list_record(iface, VKD3D_BUNDLE_DISPATCH, x, y, z, 0, 0, 0,
++            NULL, 0))
++        return;
++
+     if (!d3d12_command_list_update_compute_state(list))
+     {
+         WARN("Failed to update compute state, ignoring dispatch.\n");
+@@ -4183,6 +4298,10 @@
+ 
+     TRACE("iface %p, topology %#x.\n", iface, topology);
+ 
++    if (d3d12_command_list_record(iface, VKD3D_BUNDLE_TOPOLOGY, topology, 0, 0, 0, 0, 0,
++            NULL, 0))
++        return;
++
+     if (list->primitive_topology == topology)
+         return;
+ 
+@@ -4273,6 +4392,10 @@
+ 
+     TRACE("iface %p, blend_factor %p.\n", iface, blend_factor);
+ 
++    if (d3d12_command_list_record(iface, VKD3D_BUNDLE_BLEND_FACTOR, 0, 0, 0, 0, 0, 0,
++            blend_factor, 4 * sizeof(FLOAT)))
++        return;
++
+     vk_procs = &list->device->vk_procs;
+     VK_CALL(vkCmdSetBlendConstants(list->vk_command_buffer, blend_factor));
+ }
+@@ -4285,6 +4408,10 @@
+ 
+     TRACE("iface %p, stencil_ref %u.\n", iface, stencil_ref);
+ 
++    if (d3d12_command_list_record(iface, VKD3D_BUNDLE_STENCIL_REF, stencil_ref, 0, 0, 0, 0, 0,
++            NULL, 0))
++        return;
++
+     vk_procs = &list->device->vk_procs;
+     VK_CALL(vkCmdSetStencilReference(list->vk_command_buffer, VK_STENCIL_FRONT_AND_BACK, stencil_ref));
+ }
+@@ -4297,6 +4424,10 @@
+ 
+     TRACE("iface %p, pipeline_state %p.\n", iface, pipeline_state);
+ 
++    if (d3d12_command_list_record(iface, VKD3D_BUNDLE_PIPELINE_STATE, (uintptr_t)pipeline_state, 0, 0, 0, 0, 0,
++            NULL, 0))
++        return;
++
+     if (list->state == state)
+         return;
+ 
+@@ -4576,7 +4707,25 @@
+ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteBundle(ID3D12GraphicsCommandList6 *iface,
+         ID3D12GraphicsCommandList *command_list)
+ {
+-    FIXME("iface %p, command_list %p stub!\n", iface, command_list);
++    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList6(iface);
++    struct d3d12_command_list *bundle;
++
++    TRACE("iface %p, command_list %p.\n", iface, command_list);
++
++    if (!command_list)
++        return;
++    bundle = impl_from_ID3D12GraphicsCommandList6((ID3D12GraphicsCommandList6 *)command_list);
++    if (bundle->type != D3D12_COMMAND_LIST_TYPE_BUNDLE || bundle->is_recording)
++    {
++        WARN("Command list %p is not a closed bundle (type %#x).\n", command_list, bundle->type);
++        return;
++    }
++    if (list->type != D3D12_COMMAND_LIST_TYPE_DIRECT)
++    {
++        WARN("Bundles can only be executed on direct command lists, not type %#x.\n", list->type);
++        return;
++    }
++    d3d12_command_list_execute_bundle(list, bundle);
+ }
+ 
+ static void STDMETHODCALLTYPE d3d12_command_list_SetDescriptorHeaps(ID3D12GraphicsCommandList6 *iface,
+@@ -4612,6 +4761,10 @@
+ 
+     TRACE("iface %p, root_signature %p.\n", iface, root_signature);
+ 
++    if (d3d12_command_list_record(iface, VKD3D_BUNDLE_COMPUTE_ROOT_SIGNATURE, (uintptr_t)root_signature, 0, 0, 0, 0, 0,
++            NULL, 0))
++        return;
++
+     d3d12_command_list_set_root_signature(list, VKD3D_PIPELINE_BIND_POINT_COMPUTE,
+             unsafe_impl_from_ID3D12RootSignature(root_signature));
+ }
+@@ -4623,6 +4776,10 @@
+ 
+     TRACE("iface %p, root_signature %p.\n", iface, root_signature);
+ 
++    if (d3d12_command_list_record(iface, VKD3D_BUNDLE_GRAPHICS_ROOT_SIGNATURE, (uintptr_t)root_signature, 0, 0, 0, 0, 0,
++            NULL, 0))
++        return;
++
+     d3d12_command_list_set_root_signature(list, VKD3D_PIPELINE_BIND_POINT_GRAPHICS,
+             unsafe_impl_from_ID3D12RootSignature(root_signature));
+ }
+@@ -4666,6 +4823,10 @@
+     TRACE("iface %p, root_parameter_index %u, base_descriptor %s.\n",
+             iface, root_parameter_index, debug_gpu_handle(base_descriptor));
+ 
++    if (d3d12_command_list_record(iface, VKD3D_BUNDLE_COMPUTE_TABLE, root_parameter_index, base_descriptor.ptr, 0, 0, 0, 0,
++            NULL, 0))
++        return;
++
+     d3d12_command_list_set_descriptor_table(list, VKD3D_PIPELINE_BIND_POINT_COMPUTE,
+             root_parameter_index, base_descriptor);
+ }
+@@ -4678,6 +4839,10 @@
+     TRACE("iface %p, root_parameter_index %u, base_descriptor %s.\n",
+             iface, root_parameter_index, debug_gpu_handle(base_descriptor));
+ 
++    if (d3d12_command_list_record(iface, VKD3D_BUNDLE_GRAPHICS_TABLE, root_parameter_index, base_descriptor.ptr, 0, 0, 0, 0,
++            NULL, 0))
++        return;
++
+     d3d12_command_list_set_descriptor_table(list, VKD3D_PIPELINE_BIND_POINT_GRAPHICS,
+             root_parameter_index, base_descriptor);
+ }
+@@ -4703,6 +4868,10 @@
+     TRACE("iface %p, root_parameter_index %u, data 0x%08x, dst_offset %u.\n",
+             iface, root_parameter_index, data, dst_offset);
+ 
++    if (d3d12_command_list_record(iface, VKD3D_BUNDLE_COMPUTE_CONSTANT, root_parameter_index, data, dst_offset, 0, 0, 0,
++            NULL, 0))
++        return;
++
+     d3d12_command_list_set_root_constants(list, VKD3D_PIPELINE_BIND_POINT_COMPUTE,
+             root_parameter_index, dst_offset, 1, &data);
+ }
+@@ -4715,6 +4884,10 @@
+     TRACE("iface %p, root_parameter_index %u, data 0x%08x, dst_offset %u.\n",
+             iface, root_parameter_index, data, dst_offset);
+ 
++    if (d3d12_command_list_record(iface, VKD3D_BUNDLE_GRAPHICS_CONSTANT, root_parameter_index, data, dst_offset, 0, 0, 0,
++            NULL, 0))
++        return;
++
+     d3d12_command_list_set_root_constants(list, VKD3D_PIPELINE_BIND_POINT_GRAPHICS,
+             root_parameter_index, dst_offset, 1, &data);
+ }
+@@ -4727,6 +4900,10 @@
+     TRACE("iface %p, root_parameter_index %u, constant_count %u, data %p, dst_offset %u.\n",
+             iface, root_parameter_index, constant_count, data, dst_offset);
+ 
++    if (d3d12_command_list_record(iface, VKD3D_BUNDLE_COMPUTE_CONSTANTS, root_parameter_index, constant_count, dst_offset, 0, 0, 0,
++            data, constant_count * sizeof(uint32_t)))
++        return;
++
+     d3d12_command_list_set_root_constants(list, VKD3D_PIPELINE_BIND_POINT_COMPUTE,
+             root_parameter_index, dst_offset, constant_count, data);
+ }
+@@ -4739,6 +4916,10 @@
+     TRACE("iface %p, root_parameter_index %u, constant_count %u, data %p, dst_offset %u.\n",
+             iface, root_parameter_index, constant_count, data, dst_offset);
+ 
++    if (d3d12_command_list_record(iface, VKD3D_BUNDLE_GRAPHICS_CONSTANTS, root_parameter_index, constant_count, dst_offset, 0, 0, 0,
++            data, constant_count * sizeof(uint32_t)))
++        return;
++
+     d3d12_command_list_set_root_constants(list, VKD3D_PIPELINE_BIND_POINT_GRAPHICS,
+             root_parameter_index, dst_offset, constant_count, data);
+ }
+@@ -4802,6 +4983,10 @@
+     TRACE("iface %p, root_parameter_index %u, address %#"PRIx64".\n",
+             iface, root_parameter_index, address);
+ 
++    if (d3d12_command_list_record(iface, VKD3D_BUNDLE_COMPUTE_CBV, root_parameter_index, address, 0, 0, 0, 0,
++            NULL, 0))
++        return;
++
+     d3d12_command_list_set_root_cbv(list, VKD3D_PIPELINE_BIND_POINT_COMPUTE, root_parameter_index, address);
+ }
+ 
+@@ -4813,6 +4998,10 @@
+     TRACE("iface %p, root_parameter_index %u, address %#"PRIx64".\n",
+             iface, root_parameter_index, address);
+ 
++    if (d3d12_command_list_record(iface, VKD3D_BUNDLE_GRAPHICS_CBV, root_parameter_index, address, 0, 0, 0, 0,
++            NULL, 0))
++        return;
++
+     d3d12_command_list_set_root_cbv(list, VKD3D_PIPELINE_BIND_POINT_GRAPHICS, root_parameter_index, address);
+ }
+ 
+@@ -4873,6 +5062,10 @@
+     TRACE("iface %p, root_parameter_index %u, address %#"PRIx64".\n",
+             iface, root_parameter_index, address);
+ 
++    if (d3d12_command_list_record(iface, VKD3D_BUNDLE_COMPUTE_SRV, root_parameter_index, address, 0, 0, 0, 0,
++            NULL, 0))
++        return;
++
+     d3d12_command_list_set_root_descriptor(list, VKD3D_PIPELINE_BIND_POINT_COMPUTE,
+             root_parameter_index, address);
+ }
+@@ -4885,6 +5078,10 @@
+     TRACE("iface %p, root_parameter_index %u, address %#"PRIx64".\n",
+             iface, root_parameter_index, address);
+ 
++    if (d3d12_command_list_record(iface, VKD3D_BUNDLE_GRAPHICS_SRV, root_parameter_index, address, 0, 0, 0, 0,
++            NULL, 0))
++        return;
++
+     d3d12_command_list_set_root_descriptor(list, VKD3D_PIPELINE_BIND_POINT_GRAPHICS,
+             root_parameter_index, address);
+ }
+@@ -4897,6 +5094,10 @@
+     TRACE("iface %p, root_parameter_index %u, address %#"PRIx64".\n",
+             iface, root_parameter_index, address);
+ 
++    if (d3d12_command_list_record(iface, VKD3D_BUNDLE_COMPUTE_UAV, root_parameter_index, address, 0, 0, 0, 0,
++            NULL, 0))
++        return;
++
+     d3d12_command_list_set_root_descriptor(list, VKD3D_PIPELINE_BIND_POINT_COMPUTE,
+             root_parameter_index, address);
+ }
+@@ -4909,6 +5110,10 @@
+     TRACE("iface %p, root_parameter_index %u, address %#"PRIx64".\n",
+             iface, root_parameter_index, address);
+ 
++    if (d3d12_command_list_record(iface, VKD3D_BUNDLE_GRAPHICS_UAV, root_parameter_index, address, 0, 0, 0, 0,
++            NULL, 0))
++        return;
++
+     d3d12_command_list_set_root_descriptor(list, VKD3D_PIPELINE_BIND_POINT_GRAPHICS,
+             root_parameter_index, address);
+ }
+@@ -4923,6 +5128,10 @@
+ 
+     TRACE("iface %p, view %p.\n", iface, view);
+ 
++    if (d3d12_command_list_record(iface, VKD3D_BUNDLE_INDEX_BUFFER, view != NULL, 0, 0, 0, 0, 0,
++            view, view ? sizeof(*view) : 0))
++        return;
++
+     if (!view)
+     {
+         WARN("Ignoring NULL index buffer view.\n");
+@@ -4972,6 +5181,10 @@
+ 
+     TRACE("iface %p, start_slot %u, view_count %u, views %p.\n", iface, start_slot, view_count, views);
+ 
++    if (d3d12_command_list_record(iface, VKD3D_BUNDLE_VERTEX_BUFFERS, start_slot, view_count, views != NULL, 0, 0, 0,
++            views, views ? view_count * sizeof(*views) : 0))
++        return;
++
+     vk_procs = &device->vk_procs;
+     null_resources = &device->null_resources;
+     gpu_va_allocator = &device->gpu_va_allocator;
+@@ -6017,6 +6230,10 @@
+             iface, command_signature, max_command_count, arg_buffer, arg_buffer_offset,
+             count_buffer, count_buffer_offset);
+ 
++    if (d3d12_command_list_record(iface, VKD3D_BUNDLE_EXECUTE_INDIRECT, (uintptr_t)command_signature, max_command_count, (uintptr_t)arg_buffer, arg_buffer_offset, (uintptr_t)count_buffer, count_buffer_offset,
++            NULL, 0))
++        return;
++
+     vk_procs = &list->device->vk_procs;
+ 
+     if (count_buffer && !list->device->vk_info.KHR_draw_indirect_count)
+@@ -6280,6 +6497,99 @@
+ static void STDMETHODCALLTYPE d3d12_command_list_DispatchMesh(ID3D12GraphicsCommandList6 *iface, UINT x, UINT y, UINT z)
+ {
+     FIXME("iface %p, x %u, y %u, z %u stub!\n", iface, x, y, z);
++}
++
++static void d3d12_command_list_execute_bundle(struct d3d12_command_list *list,
++        struct d3d12_command_list *bundle)
++{
++    ID3D12GraphicsCommandList6 *iface = &list->ID3D12GraphicsCommandList6_iface;
++    D3D12_GPU_DESCRIPTOR_HANDLE table;
++    size_t i;
++
++    for (i = 0; i < bundle->bundle_command_count; ++i)
++    {
++        const struct vkd3d_bundle_command *c = &bundle->bundle_commands[i];
++        const uint64_t *a = c->args;
++
++        switch (c->op)
++        {
++            case VKD3D_BUNDLE_DRAW:
++                d3d12_command_list_DrawInstanced(iface, a[0], a[1], a[2], a[3]);
++                break;
++            case VKD3D_BUNDLE_DRAW_INDEXED:
++                d3d12_command_list_DrawIndexedInstanced(iface, a[0], a[1], a[2], (INT)(uint32_t)a[3], a[4]);
++                break;
++            case VKD3D_BUNDLE_DISPATCH:
++                d3d12_command_list_Dispatch(iface, a[0], a[1], a[2]);
++                break;
++            case VKD3D_BUNDLE_TOPOLOGY:
++                d3d12_command_list_IASetPrimitiveTopology(iface, a[0]);
++                break;
++            case VKD3D_BUNDLE_BLEND_FACTOR:
++                d3d12_command_list_OMSetBlendFactor(iface, c->data);
++                break;
++            case VKD3D_BUNDLE_STENCIL_REF:
++                d3d12_command_list_OMSetStencilRef(iface, a[0]);
++                break;
++            case VKD3D_BUNDLE_PIPELINE_STATE:
++                d3d12_command_list_SetPipelineState(iface, (ID3D12PipelineState *)(uintptr_t)a[0]);
++                break;
++            case VKD3D_BUNDLE_COMPUTE_ROOT_SIGNATURE:
++                d3d12_command_list_SetComputeRootSignature(iface, (ID3D12RootSignature *)(uintptr_t)a[0]);
++                break;
++            case VKD3D_BUNDLE_GRAPHICS_ROOT_SIGNATURE:
++                d3d12_command_list_SetGraphicsRootSignature(iface, (ID3D12RootSignature *)(uintptr_t)a[0]);
++                break;
++            case VKD3D_BUNDLE_COMPUTE_TABLE:
++                table.ptr = a[1];
++                d3d12_command_list_SetComputeRootDescriptorTable(iface, a[0], table);
++                break;
++            case VKD3D_BUNDLE_GRAPHICS_TABLE:
++                table.ptr = a[1];
++                d3d12_command_list_SetGraphicsRootDescriptorTable(iface, a[0], table);
++                break;
++            case VKD3D_BUNDLE_COMPUTE_CONSTANT:
++                d3d12_command_list_SetComputeRoot32BitConstant(iface, a[0], a[1], a[2]);
++                break;
++            case VKD3D_BUNDLE_GRAPHICS_CONSTANT:
++                d3d12_command_list_SetGraphicsRoot32BitConstant(iface, a[0], a[1], a[2]);
++                break;
++            case VKD3D_BUNDLE_COMPUTE_CONSTANTS:
++                d3d12_command_list_SetComputeRoot32BitConstants(iface, a[0], a[1], c->data, a[2]);
++                break;
++            case VKD3D_BUNDLE_GRAPHICS_CONSTANTS:
++                d3d12_command_list_SetGraphicsRoot32BitConstants(iface, a[0], a[1], c->data, a[2]);
++                break;
++            case VKD3D_BUNDLE_COMPUTE_CBV:
++                d3d12_command_list_SetComputeRootConstantBufferView(iface, a[0], a[1]);
++                break;
++            case VKD3D_BUNDLE_GRAPHICS_CBV:
++                d3d12_command_list_SetGraphicsRootConstantBufferView(iface, a[0], a[1]);
++                break;
++            case VKD3D_BUNDLE_COMPUTE_SRV:
++                d3d12_command_list_SetComputeRootShaderResourceView(iface, a[0], a[1]);
++                break;
++            case VKD3D_BUNDLE_GRAPHICS_SRV:
++                d3d12_command_list_SetGraphicsRootShaderResourceView(iface, a[0], a[1]);
++                break;
++            case VKD3D_BUNDLE_COMPUTE_UAV:
++                d3d12_command_list_SetComputeRootUnorderedAccessView(iface, a[0], a[1]);
++                break;
++            case VKD3D_BUNDLE_GRAPHICS_UAV:
++                d3d12_command_list_SetGraphicsRootUnorderedAccessView(iface, a[0], a[1]);
++                break;
++            case VKD3D_BUNDLE_INDEX_BUFFER:
++                d3d12_command_list_IASetIndexBuffer(iface, a[0] ? c->data : NULL);
++                break;
++            case VKD3D_BUNDLE_VERTEX_BUFFERS:
++                d3d12_command_list_IASetVertexBuffers(iface, a[0], a[1], a[2] ? c->data : NULL);
++                break;
++            case VKD3D_BUNDLE_EXECUTE_INDIRECT:
++                d3d12_command_list_ExecuteIndirect(iface, (ID3D12CommandSignature *)(uintptr_t)a[0], a[1],
++                        (ID3D12Resource *)(uintptr_t)a[2], a[3], (ID3D12Resource *)(uintptr_t)a[4], a[5]);
++                break;
++        }
++    }
+ }
+ 
+ static const struct ID3D12GraphicsCommandList6Vtbl d3d12_command_list_vtbl =
+diff --color -ru a/libs/vkd3d/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/libs/vkd3d/vkd3d_private.h
+--- a/libs/vkd3d/libs/vkd3d/vkd3d_private.h	2026-11-11 21:37:03
++++ b/libs/vkd3d/libs/vkd3d/vkd3d_private.h	2026-11-11 21:38:39
+@@ -1323,6 +1323,11 @@
+     struct d3d12_descriptor_heap *descriptor_heaps[64];
+     unsigned int descriptor_heap_count;
+ 
++    /* A bundle records its calls here; ExecuteBundle replays them. */
++    struct vkd3d_bundle_command *bundle_commands;
++    size_t bundle_command_count;
++    size_t bundle_commands_capacity;
++
+     struct vkd3d_private_store private_store;
+ };
+ 
