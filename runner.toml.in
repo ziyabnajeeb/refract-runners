@@ -7,8 +7,9 @@ wineserver = "bin/wineserver"
 runtimes = ["rosetta"]
 source_url = "@SOURCE_URL@"
 addons = [@ADDONS@]
-# Graphics backend per program (patches/0044).
-features = ["program-graphics"]
+# Graphics backend per program (patches/0044); open a program in full screen
+# when asked (patches/0048).
+features = ["program-graphics", "open-fullscreen"]
 
 [env]
 # Wine loads FreeType and friends by bare name; find them in the runner itself.

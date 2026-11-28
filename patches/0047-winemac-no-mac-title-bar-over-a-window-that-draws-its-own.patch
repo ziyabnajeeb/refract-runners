@@ -1,0 +1,73 @@
+winemac: no Mac title bar over a window that draws its own frame
+
+Launchers built on Qt, CEF or Electron (HoYoPlay, Netmarble, Garena) draw
+their own title bar and window buttons: they remove the Windows caption
+(WM_NCCALCSIZE puts the client top at the window top, keeping thin resize
+borders) but keep WS_CAPTION in their style. The Mac driver decorated by style alone, so a Mac title bar sat
+over the app's own top bar and hid its buttons. A captioned window whose client
+starts at its top edge now gets no Mac decorations (still resizable with
+WS_THICKFRAME), as CW hack 16933 does for Quicken's main window. Windows shows
+no frame for these windows either. Their thin resize borders on the other sides,
+invisible on Windows (DWM), are counted as host-drawn, so they are not painted
+as a light outline; macOS does the resizing, and full screen stays available
+(Window > Enter Full Screen) since the window is still resizable.
+
+--- a/dlls/winemac.drv/window.c	2026-11-28 14:48:46
++++ b/dlls/winemac.drv/window.c	2026-11-28 15:05:52
+@@ -80,6 +80,25 @@
+     return ret;
+ }
+ 
++
++/* Refract: an app that draws its own title bar removes the Windows caption
++ * (WM_NCCALCSIZE puts the client's top at the window's top), as Qt, CEF and
++ * Electron launchers do, keeping at most thin resize borders on the other
++ * sides; their style still says WS_CAPTION. A Mac title bar over such a
++ * window hides the app's own buttons, and Windows shows none: so it gets
++ * none, as CW hack 16933 does for Quicken's main window. */
++static BOOL draws_own_frame(HWND hwnd)
++{
++    RECT window;
++    POINT client = { 0, 0 };
++    UINT dpi = NtUserGetDpiForWindow(hwnd);
++
++    if (!(NtUserGetWindowLongW(hwnd, GWL_STYLE) & WS_CAPTION)) return FALSE;
++    if (!NtUserGetWindowRect(hwnd, &window, dpi)) return FALSE;
++    if (window.right <= window.left || window.bottom <= window.top) return FALSE;
++    NtUserMapWindowPoints(hwnd, 0, &client, 1, dpi);
++    return client.y == window.top;
++}
+ 
+ static struct macdrv_window_features get_window_features_for_style(DWORD style, DWORD ex_style, BOOL shaped)
+ {
+@@ -124,6 +143,13 @@
+     if (is_main_quicken_window(data->hwnd))
+     {
+         wf.resizable = TRUE;
++        return wf;
++    }
++
++    /* Refract: its own frame, no Mac title bar (see draws_own_frame) */
++    if (draws_own_frame(data->hwnd))
++    {
++        if (style & WS_THICKFRAME) wf.resizable = TRUE;
+         return wf;
+     }
+ 
+@@ -1658,6 +1684,16 @@
+     /* CW HACK 16933: No Cocoa window decorations for the Quicken main window. */
+     if (is_main_quicken_window(hwnd)) return FALSE;
+ 
++    /* Refract: a window that draws its own title bar keeps thin resize borders
++     * on its other sides, invisible on Windows (DWM). Counted as drawn by the
++     * host, so they aren't painted as a light outline; macOS does the resizing. */
++    if (draws_own_frame(hwnd))
++    {
++        *style_mask = WS_THICKFRAME | WS_DLGFRAME;
++        *ex_style_mask = WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE;
++        return TRUE;
++    }
++
+     *style_mask = ex_style = 0;
+     if (wf.title_bar)
+     {

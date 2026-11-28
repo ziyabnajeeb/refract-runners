@@ -1,0 +1,147 @@
+winemac: open a program in full screen when asked
+
+A Windows game started in a window opens in a Mac window with a title bar,
+and macOS offers full screen only through the green button. With
+AppDefaults\<exe>\Mac Driver\OpenFullScreen = y, the program's first large
+window (640x480 or more) enters macOS full screen (its own Space) once, the
+first time it is on screen at that size. Games often show a small window
+first and grow it themselves (Unity: 320x240, then maximized), so the check
+runs on every move and resize too, not only when the window is shown. The
+Wine side's own toggle refuses maximized windows, so the Cocoa side calls
+NSWindow's toggle directly. On a Mac with a notch the full-screen content
+sits below the notch, as for any Mac app.
+
+Tested: Solo Leveling: ARISE (Unity, maximized window) on a clone of its
+bottle: macOS reports full screen (style 0x400f), Wine sees fullscreen 1.
+
+Only in a/dlls/winemac.drv: cocoa_window.h
+diff -ru a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+--- a/dlls/winemac.drv/cocoa_window.m	2026-11-28 15:07:06
++++ b/dlls/winemac.drv/cocoa_window.m	2026-11-28 15:50:40
+@@ -2730,6 +2730,16 @@
+             [super toggleFullScreen:sender];
+     }
+ 
++    /* Refract: full screen asked for the program (OpenFullScreen), also for
++     * a maximized borderless game window, which toggleFullScreen: refuses. */
++    - (void) refractEnterFullScreen
++    {
++        if (self.disabled || ([self styleMask] & NSWindowStyleMaskFullScreen)) return;
++        [self setCollectionBehavior:([self collectionBehavior] | NSWindowCollectionBehaviorFullScreenPrimary)
++                                    & ~NSWindowCollectionBehaviorFullScreenAuxiliary];
++        [super toggleFullScreen:nil];
++    }
++
+     - (void) setViewsNeedDisplay:(BOOL)value
+     {
+         if (value && ![self viewsNeedDisplay])
+@@ -3573,6 +3583,22 @@
+  * it is ordered above that window.  Otherwise, it is ordered to the
+  * front.
+  */
++/***********************************************************************
++ *              macdrv_enter_fullscreen
++ *
++ * Refract: puts a window in macOS full screen (its own Space), also a
++ * borderless game window, which macOS otherwise offers full screen only
++ * for resizable windows.
++ */
++void macdrv_enter_fullscreen(macdrv_window w)
++{
++    WineWindow* window = (WineWindow*)w;
++
++    OnMainThreadAsync(^{
++        [window refractEnterFullScreen];
++    });
++}
++
+ void macdrv_order_cocoa_window(macdrv_window w, macdrv_window p,
+         macdrv_window n, bool activate)
+ {
+diff -ru a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+--- a/dlls/winemac.drv/macdrv_cocoa.h	2026-11-28 15:07:06
++++ b/dlls/winemac.drv/macdrv_cocoa.h	2026-11-28 15:50:40
+@@ -132,6 +132,7 @@
+ extern int topmost_float_inactive;
+ extern int no_dock_icon; /* Refract (patches/0034) */
+ extern bool capture_displays_for_fullscreen;
++extern bool refract_open_fullscreen;
+ /* CrossOver Hack 10912: Mac Edit menu */
+ extern int mac_edit_menu;
+ extern bool left_option_is_alt;
+@@ -534,6 +535,7 @@
+         const struct macdrv_window_state* state);
+ extern void macdrv_set_cocoa_window_title(macdrv_window w, const UniChar* title,
+         size_t length);
++extern void macdrv_enter_fullscreen(macdrv_window w);
+ extern void macdrv_order_cocoa_window(macdrv_window w, macdrv_window prev,
+         macdrv_window next, bool activate);
+ extern void macdrv_hide_cocoa_window(macdrv_window w);
+diff -ru a/dlls/winemac.drv/macdrv_main.c b/dlls/winemac.drv/macdrv_main.c
+--- a/dlls/winemac.drv/macdrv_main.c	2026-11-28 15:07:06
++++ b/dlls/winemac.drv/macdrv_main.c	2026-11-28 15:50:40
+@@ -45,6 +45,7 @@
+ int topmost_float_inactive = TOPMOST_FLOAT_INACTIVE_NONFULLSCREEN;
+ int no_dock_icon = 0;
+ bool capture_displays_for_fullscreen = false;
++bool refract_open_fullscreen = false; /* Refract: AppDefaults\<exe>\Mac Driver\OpenFullScreen */
+ BOOL allow_vsync = TRUE;
+ BOOL allow_set_gamma = TRUE;
+ /* CrossOver Hack 10912: Mac Edit menu */
+@@ -371,6 +372,10 @@
+ 
+     if (!get_config_key(hkey, appkey, "CaptureDisplaysForFullscreen", buffer, sizeof(buffer)))
+         capture_displays_for_fullscreen = IS_OPTION_TRUE(buffer[0]);
++
++    /* Refract: open the program's first window in macOS full screen. */
++    if (!get_config_key(hkey, appkey, "OpenFullScreen", buffer, sizeof(buffer)))
++        refract_open_fullscreen = IS_OPTION_TRUE(buffer[0]);
+ 
+     if (!get_config_key(hkey, appkey, "AllowVerticalSync", buffer, sizeof(buffer)))
+         allow_vsync = IS_OPTION_TRUE(buffer[0]);
+diff -ru a/dlls/winemac.drv/window.c b/dlls/winemac.drv/window.c
+--- a/dlls/winemac.drv/window.c	2026-11-28 15:24:23
++++ b/dlls/winemac.drv/window.c	2026-11-28 15:50:40
+@@ -683,6 +683,22 @@
+ /***********************************************************************
+  *              show_window
+  */
++/* Refract: open in full screen when asked (OpenFullScreen), once per
++ * process, the first time one of its windows is on screen and large (not a
++ * splash or helper). Games often show a small window first and grow it
++ * themselves (Unity: 320x240, then maximized), so this is checked on every
++ * move or resize too, not only when the window is shown. */
++static void refract_maybe_fullscreen(struct macdrv_win_data *data)
++{
++    static BOOL entered;
++
++    if (!refract_open_fullscreen || entered || !data->cocoa_window || !data->on_screen) return;
++    if (data->rects.window.right - data->rects.window.left < 640 ||
++        data->rects.window.bottom - data->rects.window.top < 480) return;
++    entered = TRUE;
++    macdrv_enter_fullscreen(data->cocoa_window);
++}
++
+ static void show_window(struct macdrv_win_data *data)
+ {
+     HWND prev = NULL;
+@@ -716,7 +732,10 @@
+     /* Refract: the program's first real window (not a tiny helper). */
+     if (data->rects.window.right - data->rects.window.left >= 200 &&
+         data->rects.window.bottom - data->rects.window.top >= 150)
++    {
+         refract_report("window");
++    }
++    refract_maybe_fullscreen(data);
+ 
+     info.cbSize = sizeof(info);
+     if (NtUserGetGUIThreadInfo(NtUserGetWindowThread(data->hwnd, NULL), &info) && info.hwndFocus &&
+@@ -1771,6 +1790,8 @@
+         macdrv_set_window_mask(data->cocoa_window, rect);
+         data->fullscreen = fullscreen;
+     }
++
++    refract_maybe_fullscreen(data);
+ 
+ done:
+     release_win_data(data);
