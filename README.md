@@ -5,7 +5,7 @@ Refract downloads these itself and checks each file against a SHA-256 checksum b
 
 | Runner | Archive SHA-256 |
 |---|---|
-| `cx-26.3.0-r10` | `57cf7f70661a37f95d872ab2134227aaca562492b7177e80eaf18f8af3f38929` |
+| `cx-26.3.0-r11` | `5c3c3ab5d1d50e06e34f441e5a5647ab2b3391a7950bcc2fefd26cb3ad878a52` |
 
 ## Sources (LGPL)
 

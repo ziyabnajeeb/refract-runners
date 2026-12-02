@@ -3,8 +3,8 @@ Subject: ntdll: RtlVirtualUnwind2 accepts NULL optional outputs
 On Windows, RtlVirtualUnwind2's HandlerData, EstablisherFrame and
 HandlerRoutine outputs may be NULL; Wine's x86_64 version wrote through
 them, so a caller passing NULL crashed in ntdll (a write to address 0).
-Forza Horizon 5 (Steam) does this on its loading-tips screen, as reported
-by the fh5-d3dmetal-fix project.
+A Steam game does this on its loading screen, as a community D3DMetal
+project reported.
 
 NULL outputs now point at locals, before the ARM64EC path too, which hands
 them on.

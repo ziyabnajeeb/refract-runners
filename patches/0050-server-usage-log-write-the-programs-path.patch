@@ -1,0 +1,36 @@
+Subject: server: Write the program's path in the usage log (CX_WINE_USAGE_LOGFILE)
+
+CrossOver's log_process_event() writes "exit <code> <seconds> <bottle> <NT
+path> <app id>" for each process when CX_WINE_USAGE_LOGFILE is set. Its
+utf8_wcstombs() started `len` at dstlen, never changed it and returned
+dstlen - len, always 0: the path was converted, then the write position
+didn't move and the space and app id were written over it. Every line came
+out as "exit 0 47 280265  --unknown--", so Refract's outcome record
+(processes_since in outcomes.rs) had no program names for crashes.
+
+Returns the bytes written. Callers size dst with get_length_utf8() first,
+so no bound is needed here.
+
+--- a/server/process.c	2026-11-30 02:29:17
++++ b/server/process.c	2026-11-30 02:29:17
+@@ -539,9 +539,9 @@
+ /* return -1 on dst buffer overflow, -2 on invalid input char */
+ static int utf8_wcstombs( const WCHAR *src, int srclen, char *dst, int dstlen )
+ {
+-    int len;
++    char *start = dst;  /* Refract (patches/0050): count what is written */
+ 
+-    for (len = dstlen; srclen; srclen--, src++)
++    for (; srclen; srclen--, src++)
+     {
+         WCHAR ch = *src;
+         unsigned int val;
+@@ -583,7 +583,7 @@
+             srclen--;
+         }
+     }
+-    return dstlen - len;
++    return dst - start;
+ }
+ 
+ static void log_process_event( struct process *process, const char *fmt, ... )

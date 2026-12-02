@@ -1,0 +1,318 @@
+Subject: schtasks: Answer /query /tn; unsupported commands fail or are no-ops, and are reported
+
+schtasks.exe returned 0 for every command it doesn't implement, /query
+included, so "does this task exist?" (`schtasks /query /tn <name>`) was
+always yes. /query /tn now looks the task up: exit 0 and its name when it
+exists, exit 1 and Windows' "ERROR: The system cannot find the file
+specified." when not. schtasks alone and /query without /tn list the
+root folder's tasks and exit 0, as on Windows (simplified: name and status;
+Wine's own test, programs/schtasks/tests/schtasks.c:223, expects exit 0).
+
+Other unsupported commands return 1, unless on the no-op list
+("schtasks:/run;...": none by default; read from the registry as 0035
+does: HKCU\Software\Wine\RefractStubs, then
+HKCU\Software\Wine\AppDefaults\<exe>\RefractStubs for the programs that
+started schtasks, while each is still running), and are reported on
+Wine's stderr as "refract-stub:<tab>schtasks<tab>noop|failed<tab><command>
+<tab><line>" (design/honest-stubs-precise.md). Upstream's /query is in
+runners/upstream/honest-stubs/ (the narrow series).
+
+Checked with runners/tests/honest-tools.c and Wine's programs/schtasks/tests.
+
+diff --git a/programs/schtasks/Makefile.in b/programs/schtasks/Makefile.in
+index f0d83da..49d424f 100644
+--- a/programs/schtasks/Makefile.in
++++ b/programs/schtasks/Makefile.in
+@@ -1,5 +1,5 @@
+ MODULE    = schtasks.exe
+-IMPORTS   = oleaut32 ole32
++IMPORTS   = oleaut32 ole32 advapi32
+ 
+ EXTRADLLFLAGS = -mconsole -municode
+ 
+diff --git a/programs/schtasks/schtasks.c b/programs/schtasks/schtasks.c
+index c943480..540dea1 100644
+--- a/programs/schtasks/schtasks.c
++++ b/programs/schtasks/schtasks.c
+@@ -20,11 +20,18 @@
+ 
+ #include "initguid.h"
+ #include "taskschd.h"
++#include "tlhelp32.h"
++
++#include <stdio.h>
++#include <stdlib.h>
+ 
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(schtasks);
+ 
++/* Set when the Task Scheduler couldn't be reached, so only that message is shown. */
++static BOOL service_not_running;
++
+ static ITaskFolder *get_tasks_root_folder(void)
+ {
+     ITaskService *service;
+@@ -40,6 +47,11 @@ static ITaskFolder *get_tasks_root_folder(void)
+     V_VT(&empty) = VT_EMPTY;
+     hres = ITaskService_Connect(service, empty, empty, empty, empty);
+     if (FAILED(hres)) {
++        /* Windows' own message for SCHED_E_SERVICE_NOT_RUNNING; the caller exits 1. */
++        if (hres == SCHED_E_SERVICE_NOT_RUNNING) {
++            fprintf(stderr, "ERROR: The Task Scheduler Service is not running.\n");
++            service_not_running = TRUE;
++        }
+         FIXME("Connect failed: %08lx\n", hres);
+         return NULL;
+     }
+@@ -335,6 +347,228 @@ static int delete_command(int argc, WCHAR *argv[])
+     return 0;
+ }
+ 
++/* schtasks, and schtasks /query without /tn: the root folder's tasks, as Windows lists them
++ * (simplified: name and status; no next run time). Exit 0, 1 if the service can't be read. */
++static int list_tasks(void)
++{
++    IRegisteredTaskCollection *tasks;
++    ITaskFolder *root;
++    LONG count = 0, i;
++    HRESULT hres;
++
++    if (!(root = get_tasks_root_folder()))
++        return 1;
++    hres = ITaskFolder_GetTasks(root, TASK_ENUM_HIDDEN, &tasks);
++    ITaskFolder_Release(root);
++    if (FAILED(hres)) {
++        FIXME("GetTasks failed: %08lx\n", hres);
++        return 1;
++    }
++    printf("\nFolder: \\\n%-40s %-22s %s\n", "TaskName", "Next Run Time", "Status");
++    printf("======================================== ====================== ===============\n");
++    IRegisteredTaskCollection_get_Count(tasks, &count);
++    for (i = 1; i <= count; i++) {
++        IRegisteredTask *task;
++        TASK_STATE state = TASK_STATE_UNKNOWN;
++        VARIANT index;
++        BSTR name;
++
++        V_VT(&index) = VT_I4;
++        V_I4(&index) = i;
++        if (FAILED(IRegisteredTaskCollection_get_Item(tasks, index, &task)))
++            continue;
++        if (SUCCEEDED(IRegisteredTask_get_Name(task, &name))) {
++            IRegisteredTask_get_State(task, &state);
++            printf("%-40ls %-22s %s\n", name, "N/A", state == TASK_STATE_DISABLED ? "Disabled" : "Ready");
++            SysFreeString(name);
++        }
++        IRegisteredTask_Release(task);
++    }
++    IRegisteredTaskCollection_Release(tasks);
++    return 0;
++}
++
++/* schtasks /query [/tn name] [other options]: with /tn, whether the task exists (exit 0 and its
++ * name, or exit 1 and Windows' message); without it, the task list. */
++static int query_command(int argc, WCHAR *argv[])
++{
++    const WCHAR *task_name = NULL;
++    IRegisteredTask *task;
++
++    while (argc) {
++        if (!wcsicmp(argv[0], L"/tn") && argc > 1) {
++            task_name = argv[1];
++            argc -= 2;
++            argv += 2;
++        } else {
++            FIXME("Unsupported query argument %s\n", debugstr_w(argv[0]));
++            argc--;
++            argv++;
++        }
++    }
++
++    if (!task_name)
++        return list_tasks();
++
++    task = get_registered_task(task_name);
++    if (!task) {
++        if (!service_not_running)
++            fprintf(stderr, "ERROR: The system cannot find the file specified.\n");
++        return 1;
++    }
++    IRegisteredTask_Release(task);
++    printf("%ls\n", task_name);
++    return 0;
++}
++
++/* `str` as UTF-8 in `buffer`, always terminated; empty if it doesn't fit. */
++static const char *utf8(const WCHAR *str, char *buffer, int size)
++{
++    if (!WideCharToMultiByte(CP_UTF8, 0, str, -1, buffer, size, NULL, NULL))
++        buffer[0] = 0;
++    return buffer;
++}
++
++/* How many of the programs that started this stub (parent, grandparent...) have their list read. */
++#define MAX_ANCESTORS 4 /* setup.exe > setup.tmp > cmd > this is 3; further would reach launchers (design/honest-stubs-precise.md) */
++
++/* Appends the REG_SZ "NoOp" of HKCU\<key> to *list (UTF-8, ';'-joined, grown as needed); nothing
++ * if the value is missing or empty, or memory runs out. */
++static void append_noop_value(char **list, const WCHAR *key)
++{
++    DWORD bytes = 0;
++    WCHAR *value;
++    char *utf8 = NULL, *grown;
++    int len;
++    size_t used = *list ? strlen(*list) : 0;
++
++    if (RegGetValueW(HKEY_CURRENT_USER, key, L"NoOp", RRF_RT_REG_SZ, NULL, NULL, &bytes) || bytes <= sizeof(WCHAR)
++            || !(value = malloc(bytes)))
++        return;
++    if (!RegGetValueW(HKEY_CURRENT_USER, key, L"NoOp", RRF_RT_REG_SZ, NULL, value, &bytes)
++            && (len = WideCharToMultiByte(CP_UTF8, 0, value, -1, NULL, 0, NULL, NULL)) > 1
++            && (utf8 = malloc(len))
++            && WideCharToMultiByte(CP_UTF8, 0, value, -1, utf8, len, NULL, NULL)
++            && (grown = realloc(*list, used + len + 1)))
++    {
++        if (used) grown[used++] = ';';
++        memcpy(grown + used, utf8, len);
++        *list = grown;
++    }
++    free(utf8);
++    free(value);
++}
++
++/* When process `pid` started, or 0 if it can't be told (it has exited, or isn't ours to ask). */
++static ULONGLONG start_time(DWORD pid)
++{
++    FILETIME created, unused;
++    ULONGLONG time = 0;
++    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
++
++    if (!process)
++        return 0;
++    if (GetProcessTimes(process, &created, &unused, &unused, &unused))
++        time = ((ULONGLONG)created.dwHighDateTime << 32) | created.dwLowDateTime;
++    CloseHandle(process);
++    return time;
++}
++
++static BOOL find_process(HANDLE snapshot, DWORD pid, PROCESSENTRY32W *entry)
++{
++    entry->dwSize = sizeof(*entry);
++    if (!Process32FirstW(snapshot, entry))
++        return FALSE;
++    do
++        if (entry->th32ProcessID == pid) return TRUE;
++    while (Process32NextW(snapshot, entry));
++    return FALSE;
++}
++
++/* The no-op list, read once: HKCU\Software\Wine\RefractStubs "NoOp" for every program, then the same
++ * value under HKCU\Software\Wine\AppDefaults\<exe>\RefractStubs for the programs that started this
++ * stub, since the program asking is the installer, not schtasks. Refract writes them
++ * (data/stubs/noop.toml, the bottle's and each program's own additions). */
++static const char *noop_list(void)
++{
++    static char *list;
++    static BOOL loaded;
++    PROCESSENTRY32W entry;
++    WCHAR key[MAX_PATH + 64];
++    DWORD pid = GetCurrentProcessId();
++    ULONGLONG child_start = start_time(pid), parent_start;
++    HANDLE snapshot;
++    int depth;
++
++    if (loaded)
++        return list ? list : "";
++    loaded = TRUE;
++    append_noop_value(&list, L"Software\\Wine\\RefractStubs");
++    snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
++    if (snapshot != INVALID_HANDLE_VALUE)
++    {
++        for (depth = 0; depth < MAX_ANCESTORS; depth++)
++        {
++            /* A parent that has exited ends the chain: its id may belong to another process by now,
++             * so a "parent" that started after its child isn't one (only the bottle's list then). */
++            if (!find_process(snapshot, pid, &entry) || !(pid = entry.th32ParentProcessID)
++                    || !find_process(snapshot, pid, &entry)
++                    || !(parent_start = start_time(pid)) || parent_start > child_start)
++                break;
++            child_start = parent_start;
++            swprintf(key, ARRAY_SIZE(key), L"Software\\Wine\\AppDefaults\\%s\\RefractStubs", entry.szExeFile);
++            append_noop_value(&list, key);
++        }
++        CloseHandle(snapshot);
++    }
++    return list ? list : "";
++}
++
++static const char noop_prefix[] = "schtasks:";
++#define NOOP_PREFIX_LEN (sizeof(noop_prefix) - 1)
++
++/* Whether `command` (UTF-8, e.g. "/run") is on the no-op list ("schtasks:/run;...", see noop_list()). */
++static BOOL on_noop_list(const char *command)
++{
++    const char *p = noop_list();
++    size_t len = strlen(command);
++
++    while (len && *p)
++    {
++        const char *end = strchr(p, ';');
++        size_t entry = end ? (size_t)(end - p) : strlen(p);
++
++        if (entry == NOOP_PREFIX_LEN + len && !_strnicmp(p, noop_prefix, NOOP_PREFIX_LEN)
++                && !_strnicmp(p + NOOP_PREFIX_LEN, command, len))
++            return TRUE;
++        if (!end) break; p = end + 1;
++    }
++    return FALSE;
++}
++
++/* A command this schtasks doesn't support hasn't been done (exit 1), unless it's on the no-op list:
++ * its effect doesn't exist in Wine. Reported on Wine's stderr for Refract's diagnosis:
++ * "refract-stub:<tab>schtasks<tab>noop|failed<tab><command><tab><line>". */
++static int unsupported_command(int argc, WCHAR *argv[])
++{
++    char line[1024] = "", part[256], command[64];
++    BOOL noop = on_noop_list(utf8(argv[0], command, sizeof(command)));
++    size_t used = 0, len;
++    int i;
++
++    for (i = 0; i < argc; i++)
++    {
++        len = strlen(utf8(argv[i], part, sizeof(part)));
++        if (used + len + 2 > sizeof(line))
++            break;
++        if (i) line[used++] = ' ';
++        memcpy(line + used, part, len + 1);
++        used += len;
++    }
++    MESSAGE("refract-stub:\tschtasks\t%s\t%s\t%s\n", noop ? "noop" : "failed", command, line);
++    return noop ? 0 : 1;
++}
++
+ int __cdecl wmain(int argc, WCHAR *argv[])
+ {
+     int i, ret = 0;
+@@ -346,15 +580,19 @@ int __cdecl wmain(int argc, WCHAR *argv[])
+     CoInitialize(NULL);
+ 
+     if (argc < 2)
+-        FIXME("Print current tasks state\n");
++        ret = list_tasks();
+     else if (!wcsicmp(argv[1], L"/change"))
+         ret = change_command(argc - 2, argv + 2);
+     else if (!wcsicmp(argv[1], L"/create"))
+         ret = create_command(argc - 2, argv + 2);
+     else if (!wcsicmp(argv[1], L"/delete"))
+         ret = delete_command(argc - 2, argv + 2);
+-    else
++    else if (!wcsicmp(argv[1], L"/query"))
++        ret = query_command(argc - 2, argv + 2);
++    else {
+         FIXME("Unsupported command %s\n", debugstr_w(argv[1]));
++        ret = unsupported_command(argc - 1, argv + 1);
++    }
+ 
+     CoUninitialize();
+     return ret;

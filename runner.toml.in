@@ -8,8 +8,9 @@ runtimes = ["rosetta"]
 source_url = "@SOURCE_URL@"
 addons = [@ADDONS@]
 # Graphics backend per program (patches/0044); open a program in full screen
-# when asked (patches/0048).
-features = ["program-graphics", "open-fullscreen"]
+# when asked (patches/0048); powershell and schtasks honest, with a no-op list
+# (patches/0035, 0036).
+features = ["program-graphics", "open-fullscreen", "honest-stubs"]
 
 [env]
 # Wine loads FreeType and friends by bare name; find them in the runner itself.

@@ -16,6 +16,7 @@ for arch in x86_64 i686; do
   "$arch-w64-mingw32-clang" -O2 -o "$WORK/schannel-$arch.exe" tests/schannel.c -lsecur32
   "$arch-w64-mingw32-clang" -O2 -o "$WORK/d3d11-$arch.exe" tests/d3d11-info.c -ld3d11 -ldxgi -luuid
   "$arch-w64-mingw32-clang" -O2 -municode -o "$WORK/steam-cmdline-$arch.exe" tests/steam-cmdline.c
+  "$arch-w64-mingw32-clang" -O1 -o "$WORK/ncrypt-keys-$arch.exe" tests/ncrypt-keys.c -lncrypt -lbcrypt
 done
 "x86_64-w64-mingw32-clang" -O0 -o "$WORK/nt-query-fields.exe" tests/nt-query-fields.c
 "x86_64-w64-mingw32-clang" -O0 -o "$WORK/nt-direct-syscalls.exe" tests/nt-direct-syscalls.c
@@ -24,7 +25,7 @@ done
 "x86_64-w64-mingw32-clang" -O0 -o "$WORK/unwind-null.exe" tests/unwind-null.c
 "x86_64-w64-mingw32-clang" -O0 -o "$WORK/udp-dual-stack.exe" tests/udp-dual-stack.c -lws2_32
 "x86_64-w64-mingw32-clang" -O0 -o "$WORK/elevation.exe" tests/elevation.c
-"x86_64-w64-mingw32-clang" -O2 -o "$WORK/honest-tools.exe" tests/honest-tools.c
+"x86_64-w64-mingw32-clang" -O2 -o "$WORK/honest-tools.exe" tests/honest-tools.c -lole32 -loleaut32
 "x86_64-w64-mingw32-clang" -O2 -o "$WORK/os-parity.exe" tests/os-parity.c
 "x86_64-w64-mingw32-clang" -O2 -o "$WORK/import-check.exe" tests/import-check.c
 "x86_64-w64-mingw32-clang" -O2 -o "$WORK/server-gone.exe" tests/server-gone.c
@@ -183,6 +184,19 @@ code=$?
 set -e
 echo "$out" | grep -E "MISMATCH" | sed 's/^/   /'
 [ $code -eq 0 ] || { echo "FAIL: honest-tools.exe ($code mismatch(es))" >&2; fail=1; }
+
+# Launchers sign in with ECDSA keys from ncrypt (Epic's DPoP): RSA and ECDSA
+# P-256/384/521, persisted and not, created, finalized, exported, signed and
+# verified, from 64- and 32-bit code (patch 0053).
+for arch in x86_64 i686; do
+  echo "== ncrypt-keys-$arch.exe"
+  set +e
+  out=$(run "$RUNNER/bin/wine" "$WORK/ncrypt-keys-$arch.exe" 2>&1)
+  code=$?
+  set -e
+  echo "$out" | grep -E "=0x" | sed 's/^/   /'
+  [ $code -eq 0 ] || { echo "FAIL: ncrypt-keys-$arch.exe ($code failed step(s))" >&2; fail=1; }
+done
 
 # Every place a program reads the OS version (RtlGetVersion, PEB,
 # KUSER_SHARED_DATA, registry) must agree, as must processor count and

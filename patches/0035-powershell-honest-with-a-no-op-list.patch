@@ -1,0 +1,497 @@
+Subject: powershell: Honest exit codes, with a no-op list, and every command reported
+
+Wine's powershell.exe is a stub: it runs nothing and returned 0 for every
+command. Installers test conditions through PowerShell's exit code, e.g.
+the Netmarble Launcher's setup (Solo Leveling):
+    powershell -C "if ((Get-CimInstance -ClassName Win32_Process | ? {...
+        'C:\Program Files\Netmarble\Netmarble Launcher'...}).Count -gt 0)
+        { exit 0 } else { exit 1 }"
+Exit 0 told it the launcher was running; it stopped (exit code 2).
+
+A command the stub didn't run hasn't succeeded: exit 1. Except:
+- "exit N" (also from -command - input), which it runs;
+- plain statements (no condition, block, pipeline or flow keyword) whose
+  every part (separated by ';' or a line break) starts with a cmdlet on
+  the no-op list
+  ("powershell:Unblock-File;..."), whose effect doesn't exist in Wine
+  (Defender settings, file marks, execution policy), so the state the
+  caller wants already holds. A no-op never answers a condition.
+
+The no-op list is read from the registry, once: REG_SZ "NoOp" under
+HKCU\Software\Wine\RefractStubs for every program, then the same value
+under HKCU\Software\Wine\AppDefaults\<exe>\RefractStubs for the programs
+that started powershell (parent, grandparent..., up to 4, while each is
+still running: a parent that started after its child isn't one, its id
+reused), because the program asking is the installer, not powershell. Refract writes them
+(data/stubs/noop.toml, the bottle's and each program's own additions).
+-EncodedCommand is decoded first. Every command is reported on Wine's
+stderr: "refract-stub:<tab>powershell<tab>noop|failed|query<tab><first
+cmdlet not on the list><tab><command>", for Refract's diagnosis
+(design/honest-stubs-precise.md).
+
+Checked with runners/tests/honest-tools.c.
+
+diff --git a/programs/powershell/Makefile.in b/programs/powershell/Makefile.in
+index 3548fb2..d1abc5a 100644
+--- a/programs/powershell/Makefile.in
++++ b/programs/powershell/Makefile.in
+@@ -1,4 +1,5 @@
+ MODULE    = powershell.exe
++IMPORTS   = crypt32 advapi32
+ 
+ EXTRADLLFLAGS = -mconsole -municode
+ 
+diff --git a/programs/powershell/main.c b/programs/powershell/main.c
+index 25a4d13..204d761 100644
+--- a/programs/powershell/main.c
++++ b/programs/powershell/main.c
+@@ -16,33 +16,431 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
++#include <stdio.h>
++#include <stdlib.h>
++#include <windows.h>
++#include <wincrypt.h>
++#include <tlhelp32.h>
++
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(powershell);
+ 
++/* This stub runs no PowerShell. A command it didn't run hasn't succeeded (exit 1), except "exit N",
++ * which it runs, and plain statements (no condition, block or pipeline) made only of cmdlets on the
++ * no-op list ("powershell:Unblock-File;...", see noop_list()) whose effect doesn't exist in Wine, so
++ * the state the caller wants already holds. A no-op never answers a condition. Each command is
++ * reported on Wine's stderr for Refract's diagnosis:
++ * "refract-stub:<tab>powershell<tab>noop|failed|query<tab><first cmdlet not on the list><tab><command>". */
++
++/* How many of the programs that started this stub (parent, grandparent...) have their list read. */
++#define MAX_ANCESTORS 4 /* setup.exe > setup.tmp > cmd > this is 3; further would reach launchers (design/honest-stubs-precise.md) */
++
++/* Appends the REG_SZ "NoOp" of HKCU\<key> to *list (UTF-8, ';'-joined, grown as needed); nothing
++ * if the value is missing or empty, or memory runs out. */
++static void append_noop_value(char **list, const WCHAR *key)
++{
++    DWORD bytes = 0;
++    WCHAR *value;
++    char *utf8 = NULL, *grown;
++    int len;
++    size_t used = *list ? strlen(*list) : 0;
++
++    if (RegGetValueW(HKEY_CURRENT_USER, key, L"NoOp", RRF_RT_REG_SZ, NULL, NULL, &bytes) || bytes <= sizeof(WCHAR)
++            || !(value = malloc(bytes)))
++        return;
++    if (!RegGetValueW(HKEY_CURRENT_USER, key, L"NoOp", RRF_RT_REG_SZ, NULL, value, &bytes)
++            && (len = WideCharToMultiByte(CP_UTF8, 0, value, -1, NULL, 0, NULL, NULL)) > 1
++            && (utf8 = malloc(len))
++            && WideCharToMultiByte(CP_UTF8, 0, value, -1, utf8, len, NULL, NULL)
++            && (grown = realloc(*list, used + len + 1)))
++    {
++        if (used) grown[used++] = ';';
++        memcpy(grown + used, utf8, len);
++        *list = grown;
++    }
++    free(utf8);
++    free(value);
++}
++
++/* When process `pid` started, or 0 if it can't be told (it has exited, or isn't ours to ask). */
++static ULONGLONG start_time(DWORD pid)
++{
++    FILETIME created, unused;
++    ULONGLONG time = 0;
++    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
++
++    if (!process)
++        return 0;
++    if (GetProcessTimes(process, &created, &unused, &unused, &unused))
++        time = ((ULONGLONG)created.dwHighDateTime << 32) | created.dwLowDateTime;
++    CloseHandle(process);
++    return time;
++}
++
++static BOOL find_process(HANDLE snapshot, DWORD pid, PROCESSENTRY32W *entry)
++{
++    entry->dwSize = sizeof(*entry);
++    if (!Process32FirstW(snapshot, entry))
++        return FALSE;
++    do
++        if (entry->th32ProcessID == pid) return TRUE;
++    while (Process32NextW(snapshot, entry));
++    return FALSE;
++}
++
++/* The no-op list, read once: HKCU\Software\Wine\RefractStubs "NoOp" for every program, then the same
++ * value under HKCU\Software\Wine\AppDefaults\<exe>\RefractStubs for the programs that started this
++ * stub (up to MAX_ANCESTORS, while each is still running), since the program asking is the
++ * installer, not powershell. Refract writes them
++ * (data/stubs/noop.toml, the bottle's and each program's own additions). */
++static const char *noop_list(void)
++{
++    static char *list;
++    static BOOL loaded;
++    PROCESSENTRY32W entry;
++    WCHAR key[MAX_PATH + 64];
++    DWORD pid = GetCurrentProcessId();
++    ULONGLONG child_start = start_time(pid), parent_start;
++    HANDLE snapshot;
++    int depth;
++
++    if (loaded)
++        return list ? list : "";
++    loaded = TRUE;
++    append_noop_value(&list, L"Software\\Wine\\RefractStubs");
++    snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
++    if (snapshot != INVALID_HANDLE_VALUE)
++    {
++        for (depth = 0; depth < MAX_ANCESTORS; depth++)
++        {
++            /* A parent that has exited ends the chain: its id may belong to another process by now,
++             * so a "parent" that started after its child isn't one (only the bottle's list then). */
++            if (!find_process(snapshot, pid, &entry) || !(pid = entry.th32ParentProcessID)
++                    || !find_process(snapshot, pid, &entry)
++                    || !(parent_start = start_time(pid)) || parent_start > child_start)
++                break;
++            child_start = parent_start;
++            swprintf(key, ARRAY_SIZE(key), L"Software\\Wine\\AppDefaults\\%s\\RefractStubs", entry.szExeFile);
++            append_noop_value(&list, key);
++        }
++        CloseHandle(snapshot);
++    }
++    return list ? list : "";
++}
++
++static const char noop_prefix[] = "powershell:";
++#define NOOP_PREFIX_LEN (sizeof(noop_prefix) - 1)
++/* Longest cmdlet name a report names; a longer word is reported as "-". */
++#define MAX_REPORTED_CMDLET 63
++
++enum kind { KIND_EXIT, KIND_QUERY, KIND_NOOP, KIND_FAILED };
++
++static void report(const char *kind, const char *cmdlet, size_t cmdlet_len, const char *command)
++{
++    char line[1024];
++    size_t i;
++
++    lstrcpynA(line, command, sizeof(line));
++    for (i = 0; line[i]; i++)
++        if (line[i] == '\n' || line[i] == '\r' || line[i] == '\t') line[i] = ' ';
++    if (!cmdlet_len || cmdlet_len > MAX_REPORTED_CMDLET)
++        MESSAGE("refract-stub:\tpowershell\t%s\t-\t%s\n", kind, line);
++    else
++        MESSAGE("refract-stub:\tpowershell\t%s\t%.*s\t%s\n", kind, (int)cmdlet_len, cmdlet, line);
++}
++
++static BOOL on_noop_list(const char *name, size_t len)
++{
++    const char *p = noop_list();
++
++    while (*p)
++    {
++        const char *end = strchr(p, ';');
++        size_t entry = end ? (size_t)(end - p) : strlen(p);
++
++        if (entry == NOOP_PREFIX_LEN + len && !_strnicmp(p, noop_prefix, NOOP_PREFIX_LEN)
++                && !_strnicmp(p + NOOP_PREFIX_LEN, name, len))
++            return TRUE;
++        if (!end) break; p = end + 1;
++    }
++    return FALSE;
++}
++
++/* Whether every part of `command` (separated by ';' or a line break) starts with a cmdlet on the no-op list (an alias,
++ * a program, a script or an assignment doesn't count); if not, the first part's leading word that
++ * isn't, in *missing (a cmdlet name or anything else). */
++static BOOL only_noop_cmdlets(const char *command, const char **missing, size_t *missing_len)
++{
++    const char *p = command, *start;
++    BOOL found = FALSE;
++    size_t len;
++
++    *missing = NULL;
++    *missing_len = 0;
++    for (;;)
++    {
++        while (isspace((unsigned char)*p) || *p == ';') p++;
++        if (!*p)
++            return found;
++        start = p;
++        for (len = 0; isalnum((unsigned char)p[len]) || p[len] == '-'; len++)
++            ;
++        if (!len || start[0] == '-' || start[len - 1] == '-' || !memchr(start, '-', len)
++                || !on_noop_list(start, len))
++        {
++            *missing = start;
++            *missing_len = len;
++            return FALSE;
++        }
++        found = TRUE;
++        /* The next statement: after a ';' or a line break (a script with several lines). */
++        p = start + strcspn(start, ";\r\n");
++        if (!*p)
++            return TRUE;
++    }
++}
++
++/* "exit" or "exit N", with an optional ';': the one command this stub runs. */
++static BOOL exit_command(const char *command, int *code)
++{
++    const char *p = command;
++    char *end;
++
++    while (isspace((unsigned char)*p)) p++;
++    if (_strnicmp(p, "exit", 4) || (p[4] && !isspace((unsigned char)p[4]) && p[4] != ';'))
++        return FALSE;
++    p += 4;
++    *code = strtol(p, &end, 10);
++    p = end;
++    while (isspace((unsigned char)*p) || *p == ';') p++;
++    return !*p;
++}
++
++/* A statement with no condition, block, pipeline or flow keyword: the only kind a no-op may answer. */
++static BOOL plain_statement(const char *command)
++{
++    static const char *keywords[] = { "if", "elseif", "else", "exit", "return", "throw", "while", "switch", "foreach" };
++    const char *p;
++    size_t i, len;
++
++    if (strpbrk(command, "{}|"))
++        return FALSE;
++    for (p = command; *p; p++)
++    {
++        if (!isalpha((unsigned char)*p) || (p > command && isalnum((unsigned char)p[-1])))
++            continue;
++        for (len = 0; isalpha((unsigned char)p[len]); len++)
++            ;
++        for (i = 0; i < ARRAY_SIZE(keywords); i++)
++            if (len == strlen(keywords[i]) && !_strnicmp(p, keywords[i], len))
++                return FALSE;
++    }
++    return TRUE;
++}
++
++/* What `command` is, worked out once: "exit N" (in *code), a condition or block (a query), a
++ * no-op, or a command this stub didn't run; *missing names the first word not on the no-op list. */
++static enum kind classify(const char *command, int *code, const char **missing, size_t *missing_len)
++{
++    *missing = NULL;
++    *missing_len = 0;
++    if (exit_command(command, code))
++        return KIND_EXIT;
++    if (!plain_statement(command))
++    {
++        only_noop_cmdlets(command, missing, missing_len);
++        return KIND_QUERY;
++    }
++    return only_noop_cmdlets(command, missing, missing_len) ? KIND_NOOP : KIND_FAILED;
++}
++
++/* Reports a classified command and returns its exit code. */
++static int finish(enum kind kind, int code, const char *command, const char *missing, size_t missing_len)
++{
++    switch (kind)
++    {
++    case KIND_EXIT:
++        return code;
++    case KIND_QUERY:
++        report("query", missing, missing_len, command);
++        return 1;
++    case KIND_NOOP:
++        report("noop", NULL, 0, command);
++        return 0;
++    case KIND_FAILED:
++        break;
++    }
++    report("failed", missing, missing_len, command);
++    return 1;
++}
++
++static int run_command(const char *command)
++{
++    const char *missing;
++    size_t missing_len;
++    int code = 0;
++    enum kind kind = classify(command, &code, &missing, &missing_len);
++
++    return finish(kind, code, command, missing, missing_len);
++}
++
++/* -Command -: commands from standard input, until "exit N" or its end. */
++static int run_stdin(void)
++{
++    char line[4096];
++    BOOL failed = FALSE, logic = FALSE;
++    const char *missing;
++    size_t missing_len;
++    enum kind kind;
++    int code;
++
++    while (fgets(line, sizeof(line), stdin))
++    {
++        if (strspn(line, " \t\r\n") == strlen(line))
++            continue;
++        code = 0;
++        kind = classify(line, &code, &missing, &missing_len);
++        /* After a condition or a block, an "exit N" belongs to logic this stub didn't run. */
++        if (kind == KIND_EXIT && !logic)
++            return code;
++        if (kind == KIND_QUERY)
++            logic = TRUE;
++        if (finish(kind, code, line, missing, missing_len))
++            failed = TRUE;
++    }
++    return failed ? 1 : 0;
++}
++
++static char *to_utf8(const WCHAR *str)
++{
++    int len = WideCharToMultiByte(CP_UTF8, 0, str, -1, NULL, 0, NULL, NULL);
++    char *ret = malloc(len > 0 ? len : 1);
++
++    if (!ret)
++        return NULL;
++    if (len <= 0 || !WideCharToMultiByte(CP_UTF8, 0, str, -1, ret, len, NULL, NULL))
++        ret[0] = 0;
++    return ret;
++}
++
++/* -EncodedCommand: base64 of UTF-16LE text. */
++static int run_encoded(const WCHAR *base64)
++{
++    DWORD size = 0;
++    WCHAR *text;
++    char *command;
++    int ret;
++
++    if (!CryptStringToBinaryW(base64, 0, CRYPT_STRING_BASE64, NULL, &size, NULL, NULL)
++            || !(text = calloc(1, size + sizeof(WCHAR))))
++    {
++        report("failed", NULL, 0, "-EncodedCommand (not base64)");
++        return 1;
++    }
++    CryptStringToBinaryW(base64, 0, CRYPT_STRING_BASE64, (BYTE *)text, &size, NULL, NULL);
++    if (!(command = to_utf8(text)))
++    {
++        free(text);
++        return 1;
++    }
++    ret = run_command(command);
++    free(command);
++    free(text);
++    return ret;
++}
++
++/* The rest of the command line, from argv[first], as one command. */
++static int run_args(int first, int argc, WCHAR *argv[])
++{
++    size_t len = 1;
++    char *command, *part;
++    int i, ret;
++
++    for (i = first; i < argc; i++)
++        len += wcslen(argv[i]) * 3 + 1;
++    if (!(command = calloc(1, len)))
++        return 1;
++    for (i = first; i < argc; i++)
++    {
++        if (!(part = to_utf8(argv[i])))
++            continue;
++        if (i > first) strcat(command, " ");
++        strcat(command, part);
++        free(part);
++    }
++    ret = run_command(command);
++    free(command);
++    return ret;
++}
++
++/* Whether `arg` (-name or /name) is `name`, or a prefix of it at least `shortest` letters long. */
++static BOOL option(const WCHAR *arg, const WCHAR *name, size_t shortest)
++{
++    size_t len = wcslen(arg);
++
++    return (arg[0] == '-' || arg[0] == '/') && len > 1 && len - 1 >= shortest && len - 1 <= wcslen(name)
++           && !wcsnicmp(arg + 1, name, len - 1);
++}
++
++enum action { SKIP_VALUE, COMMAND, ENCODED, SCRIPT_FILE };
++
++/* PowerShell's options that take a value; the first match wins, and any other option is a switch. */
++static const struct
++{
++    const WCHAR *name;
++    size_t shortest;
++    enum action action;
++} options[] =
++{
++    { L"command", 0, COMMAND },
++    { L"encodedcommand", 1, ENCODED },
++    { L"ec", 2, ENCODED },
++    { L"file", 0, SCRIPT_FILE },
++    { L"ep", 2, SKIP_VALUE },
++    { L"executionpolicy", 2, SKIP_VALUE },
++    { L"windowstyle", 1, SKIP_VALUE },
++    { L"inputformat", 2, SKIP_VALUE },
++    { L"outputformat", 2, SKIP_VALUE },
++    { L"configurationname", 2, SKIP_VALUE },
++    { L"version", 2, SKIP_VALUE },
++    { L"psconsolefile", 2, SKIP_VALUE },
++    { L"workingdirectory", 2, SKIP_VALUE },
++};
++
+ int __cdecl wmain(int argc, WCHAR *argv[])
+ {
+-    int i;
++    char *file;
++    int i, j;
+ 
+-    WINE_FIXME("stub.\n");
+-    for (i = 0; i < argc; i++)
++    for (i = 1; i < argc; i++)
+     {
+-        WINE_FIXME("argv[%d] %s\n", i, wine_dbgstr_w(argv[i]));
+-        if (!wcsicmp(argv[i], L"-command") && i < argc - 1 && !wcscmp(argv[i + 1], L"-"))
++        TRACE("argv[%d] %s\n", i, debugstr_w(argv[i]));
++        if (argv[i][0] != '-' && argv[i][0] != '/')
++            return run_args(i, argc, argv);
++        for (j = 0; j < ARRAY_SIZE(options); j++)
++            if (option(argv[i], options[j].name, options[j].shortest))
++                break;
++        if (j == ARRAY_SIZE(options) || i + 1 >= argc)
++            continue;
++        switch (options[j].action)
+         {
+-            char command[4096], *p;
+-
+-            ++i;
+-            while (fgets(command, sizeof(command), stdin))
+-            {
+-                WINE_FIXME("command %s.\n", debugstr_a(command));
+-                p = command;
+-                while (*p && !isspace(*p)) ++p;
+-                *p = 0;
+-                if (!stricmp(command, "exit"))
+-                    break;
+-            }
++        case COMMAND:
++            if (!wcscmp(argv[i + 1], L"-"))
++                return run_stdin();
++            return run_args(i + 1, argc, argv);
++        case ENCODED:
++            return run_encoded(argv[i + 1]);
++        case SCRIPT_FILE:
++            file = to_utf8(argv[i + 1]);
++            report("failed", NULL, 0, file ? file : "-File");
++            free(file);
++            return 1;
++        case SKIP_VALUE:
++            i++;
++            break;
+         }
+     }
+-    return 0;
++    report("failed", NULL, 0, "(no command)");
++    return 1;
+ }

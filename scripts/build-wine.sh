@@ -1,6 +1,7 @@
 #!/bin/sh
 # Build Wine from the CodeWeavers sources into runners/build/ (git-ignored).
-# Usage: runners/scripts/build-wine.sh [deps|gstreamer|vulkan|source|configure|build|install|addons|components|dxvk|all]   (default: all)
+# Usage: runners/scripts/build-wine.sh [deps|freetype|gstreamer|vulkan|source|configure|build|install|addons|components|dxvk|all]   (default: all)
+# RUNNER_ARCH=arm64 builds only the `freetype` step for the ARM64 runner (build-arm64.sh), into build/deps-arm64.
 # Requires runners/scripts/toolchain.sh to have run once.
 set -eu
 # Build natively, even when started from a shell running under Rosetta: Apple's
@@ -15,11 +16,14 @@ RUNNERS=$(pwd)
 CX_SRC=$RUNNERS/../third_party/codeweavers/crossover-sources-$CX_VERSION
 # Patched copy of $CX_SRC/wine; the archive itself stays read-only.
 SRC=$RUNNERS/build/src/wine
-BUILD=$RUNNERS/build/wine-x86_64
+ARCH=${RUNNER_ARCH:-x86_64}
+BUILD=$RUNNERS/build/wine-$ARCH
 DIST=$RUNNERS/build/dist/$ID
 DEPS=$RUNNERS/build/deps # libraries Wine depends on, with headers; build-only
+[ "$ARCH" = x86_64 ] || DEPS=$RUNNERS/build/deps-$ARCH
 JOBS=$(sysctl -n hw.ncpu)
 STEP=${1:-all}
+case $ARCH:$STEP in x86_64:* | *:freetype) ;; *) echo "RUNNER_ARCH=$ARCH only builds the freetype step" >&2; exit 2 ;; esac
 
 [ -d "$CX_SRC/wine" ] || { echo "missing $CX_SRC; run scripts/fetch-third-party.sh" >&2; exit 1; }
 . "$RUNNERS/toolchain/env.sh"
@@ -28,8 +32,8 @@ STEP=${1:-all}
 # the compiler targets x86_64; test programs and Wine's own build tools come out
 # x86_64 and run under Rosetta automatically, so configure scripts still work.
 # Xcode's clang for the Mac side, by full path (llvm-mingw has its own `clang`).
-CC="$(xcrun -f clang) -arch x86_64"
-CXX="$(xcrun -f clang++) -arch x86_64" # for GStreamer's meson checks
+CC="$(xcrun -f clang) -arch $ARCH"
+CXX="$(xcrun -f clang++) -arch $ARCH" # for GStreamer's meson checks
 OBJC=$CC
 # The /usr/bin shims normally set these; calling clang directly needs them explicit.
 SDKROOT=$(xcrun --show-sdk-path)
@@ -64,7 +68,7 @@ FREETYPE_SOURCES="
 
 deps_freetype() {
   ft=$CX_SRC/freetype
-  obj=$RUNNERS/build/freetype-x86_64
+  obj=$RUNNERS/build/freetype-$ARCH
   rm -rf "$obj" && mkdir -p "$obj" "$DEPS/lib" "$DEPS/include/freetype2"
   for f in $FREETYPE_SOURCES; do
     $CC -O2 -fPIC -DFT2_BUILD_LIBRARY -I"$ft/include" -c "$ft/src/$f" \
@@ -260,7 +264,7 @@ deps_ffmpeg() {
 # Prints their file names.
 # MoltenVK (Vulkan on Metal), from the archive's moltenvk/: Wine's
 # winevulkan loads it at runtime, and DXVK and vkd3d run on it. Needs full
-# Xcode (see docs/xcode-commands.md) and the network once: its own
+# Xcode (see docs/guides/dev-setup.md) and the network once: its own
 # fetchDependencies clones the Khronos libraries at the revisions pinned in
 # ExternalRevisions. SPIRV-Cross comes from the archive instead, because the
 # script would look for it next to the git repo it sits in (ours), with
@@ -561,7 +565,7 @@ install() {
 
 # DXMT (D3D10/11 -> Metal), the upstream author's release build. Building it
 # ourselves needs full Xcode with the Metal toolchain and LLVM 15
-# (docs/DEVELOPMENT.md upstream). v0.80 is the last MIT release; later ones are
+# (https://github.com/3Shain/dxmt/blob/main/docs/DEVELOPMENT.md). v0.80 is the last MIT release; later ones are
 # LGPL, which also works for us.
 DXMT=v0.80
 DXMT_SHA256=8f260e36b5739e68f3bad613381441385c4dc7b85b78ba8de653d5a6a264529d
@@ -606,6 +610,7 @@ tools() {
 
 case $STEP in
   deps) deps ;;
+  freetype) deps_freetype ;;
   gstreamer) deps_glib && deps_gstreamer && deps_ffmpeg && bundle_libs && bundle_gstreamer ;;
   vulkan) deps_moltenvk && bundle_moltenvk ;;
   bundle) bundle_libs && bundle_gstreamer && bundle_moltenvk && check_self_contained ;;

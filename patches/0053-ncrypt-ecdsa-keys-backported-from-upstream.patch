@@ -1,0 +1,934 @@
+Subject: ncrypt: ECDSA keys and the 2026 ncrypt fixes, backported from upstream Wine
+
+Epic Games Launcher signs its sign-in requests (DPoP) with an ECDSA P-256 key
+it creates through NCryptCreatePersistedKey. This Wine's ncrypt handled only
+RSA there ("Algorithm not handled", NTE_NOT_SUPPORTED 0x80090029), so every
+Epic Online Services sign-in failed and the launcher showed "trouble
+reconnecting" (Refract features F4.37).
+
+Upstream Wine's ncrypt has it. These upstream commits (wine-mirror ids), in
+order and unchanged, authorship kept; the first five are what the ECDSA series
+builds on:
+
+  0a13e4af4b ncrypt: Support ECDSA_P256. (Hans Leidekker <hans@codeweavers.com>, 2026-01-05)
+  4426edc42a ncrypt: Validate data parameter in NCryptImportKey(). (Hans Leidekker <hans@codeweavers.com>, 2026-09-04)
+  f16ee9c3ea ncrypt: Don't allow setting NCRYPT_PROVIDER_HANDLE_PROPERTY property in NCryptSetProperty. (Piotr Caban <piotr@codeweavers.com>, 2026-09-24)
+  6f0403ada5 ncrypt: Make ncrypt provider handles refcounted. (Piotr Caban <piotr@codeweavers.com>, 2026-09-24)
+  c30414f652 ncrypt: Support NCRYPT_NO_PADDING_FLAG and NCRYPT_PAD_OAEP_FLAG in NCryptEncrypt(). (Hans Leidekker <hans@codeweavers.com>, 2026-10-22)
+  dc3e79b425 ncrypt: Implement NCryptDecrypt(). (Hans Leidekker <hans@codeweavers.com>, 2026-10-22)
+  f0d380f2ba ncrypt: Add ECDSA_P256/P384/P521 support. (Hans Leidekker <hans@codeweavers.com>, 2026-10-22)
+  4404cd751b ncrypt: Use a common object header in key and provider structures. (Hans Leidekker <hans@codeweavers.com>, 2026-10-25)
+  62d82e3761 ncrypt: Set algorithm group property for ECDSA keys. (Hans Leidekker <hans@codeweavers.com>, 2026-10-29)
+  2020261203 ncrypt: Don't fail on unhandled parameters in NCryptImportKey(). (Hans Leidekker <hans@codeweavers.com>, 2026-10-29)
+
+Checked with runners/tests/ncrypt-keys.c (RSA and ECDSA P-256/384/521,
+persisted and not: create, finalize, export, sign, verify).
+
+diff --git a/dlls/ncrypt/main.c b/dlls/ncrypt/main.c
+index 3511f8f..c05a03c 100644
+--- a/dlls/ncrypt/main.c
++++ b/dlls/ncrypt/main.c
+@@ -27,11 +27,56 @@
+ #include "winbase.h"
+ #include "ncrypt.h"
+ #include "bcrypt.h"
+-#include "ncrypt_internal.h"
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(ncrypt);
+ 
++enum algid
++{
++    /* symmetric */
++    AES,
++    /* asymmetric */
++    RSA,
++    DSA,
++    ECDSA,
++    ECDSA_P256,
++    ECDSA_P384,
++    ECDSA_P521,
++};
++
++enum object_type
++{
++    KEY,
++    PROVIDER,
++};
++
++struct object_property
++{
++    WCHAR *key;
++    DWORD  value_size;
++    void  *value;
++};
++
++struct object
++{
++    enum object_type        type;
++    LONG                    refs;
++    DWORD                   num_properties;
++    struct object_property *properties;
++};
++
++struct key
++{
++    struct object     obj;
++    enum algid        algid;
++    BCRYPT_KEY_HANDLE handle;
++};
++
++struct provider
++{
++    struct object obj;
++};
++
+ static SECURITY_STATUS map_ntstatus(NTSTATUS status)
+ {
+     switch (status)
+@@ -50,14 +95,30 @@ static SECURITY_STATUS map_ntstatus(NTSTATUS status)
+     }
+ }
+ 
+-static struct object *allocate_object(enum object_type type)
++static struct key *allocate_key(void)
+ {
+-    struct object *ret;
++    struct key *ret;
+     if (!(ret = calloc(1, sizeof(*ret)))) return NULL;
+-    ret->type = type;
++    ret->obj.type = KEY;
++    ret->obj.refs = 1;
+     return ret;
+ }
+ 
++static struct provider *allocate_provider(void)
++{
++    struct provider *ret;
++    if (!(ret = calloc(1, sizeof(*ret)))) return NULL;
++    ret->obj.type = PROVIDER;
++    ret->obj.refs = 1;
++    return ret;
++}
++
++static void provider_addref(NCRYPT_PROV_HANDLE handle)
++{
++    struct provider *provider = (struct provider *)handle;
++    InterlockedIncrement(&provider->obj.refs);
++}
++
+ static struct object_property *get_object_property(struct object *object, const WCHAR *name)
+ {
+     unsigned int i;
+@@ -126,28 +187,52 @@ static SECURITY_STATUS set_object_property(struct object *object, const WCHAR *n
+     return ERROR_SUCCESS;
+ }
+ 
+-static struct object *create_key_object(enum algid algid, NCRYPT_PROV_HANDLE provider)
++static struct key *create_key_object(enum algid algid, NCRYPT_PROV_HANDLE provider)
+ {
+     NCRYPT_SUPPORTED_LENGTHS supported_lengths = {512, 16384, 8, 1024};
+-    struct object *object;
++    struct key *key;
+     DWORD dw_value;
+ 
++    if (!(key = allocate_key())) return NULL;
++
+     switch (algid)
+     {
+     case RSA:
+-        if (!(object = allocate_object(KEY))) return NULL;
+-
+-        object->key.algid = RSA;
+-        set_object_property(object, NCRYPT_ALGORITHM_PROPERTY, (BYTE *)BCRYPT_RSA_ALGORITHM,
++        key->algid = RSA;
++        set_object_property(&key->obj, NCRYPT_ALGORITHM_PROPERTY, (BYTE *)BCRYPT_RSA_ALGORITHM,
+                             sizeof(BCRYPT_RSA_ALGORITHM));
+-        set_object_property(object, NCRYPT_ALGORITHM_GROUP_PROPERTY, (BYTE *)BCRYPT_RSA_ALGORITHM,
++        set_object_property(&key->obj, NCRYPT_ALGORITHM_GROUP_PROPERTY, (BYTE *)BCRYPT_RSA_ALGORITHM,
+                             sizeof(BCRYPT_RSA_ALGORITHM));
+-        set_object_property(object, NCRYPT_LENGTHS_PROPERTY, (BYTE *)&supported_lengths,
++        set_object_property(&key->obj, NCRYPT_LENGTHS_PROPERTY, (BYTE *)&supported_lengths,
+                             sizeof(supported_lengths));
+         dw_value = 128;
+-        set_object_property(object, NCRYPT_BLOCK_LENGTH_PROPERTY, (BYTE *)&dw_value, sizeof(dw_value));
++        set_object_property(&key->obj, NCRYPT_BLOCK_LENGTH_PROPERTY, (BYTE *)&dw_value, sizeof(dw_value));
+         dw_value = 128;
+-        set_object_property(object, BCRYPT_SIGNATURE_LENGTH, (BYTE *)&dw_value, sizeof(dw_value));
++        set_object_property(&key->obj, BCRYPT_SIGNATURE_LENGTH, (BYTE *)&dw_value, sizeof(dw_value));
++        break;
++
++    case ECDSA_P256:
++        key->algid = ECDSA_P256;
++        set_object_property(&key->obj, NCRYPT_ALGORITHM_PROPERTY, (BYTE *)BCRYPT_ECDSA_P256_ALGORITHM,
++                            sizeof(BCRYPT_ECDSA_P256_ALGORITHM));
++        set_object_property(&key->obj, NCRYPT_ALGORITHM_GROUP_PROPERTY, (BYTE *)BCRYPT_ECDSA_ALGORITHM,
++                            sizeof(BCRYPT_ECDSA_ALGORITHM));
++        break;
++
++    case ECDSA_P384:
++        key->algid = ECDSA_P384;
++        set_object_property(&key->obj, NCRYPT_ALGORITHM_PROPERTY, (BYTE *)BCRYPT_ECDSA_P384_ALGORITHM,
++                            sizeof(BCRYPT_ECDSA_P384_ALGORITHM));
++        set_object_property(&key->obj, NCRYPT_ALGORITHM_GROUP_PROPERTY, (BYTE *)BCRYPT_ECDSA_ALGORITHM,
++                            sizeof(BCRYPT_ECDSA_ALGORITHM));
++        break;
++
++    case ECDSA_P521:
++        key->algid = ECDSA_P521;
++        set_object_property(&key->obj, NCRYPT_ALGORITHM_PROPERTY, (BYTE *)BCRYPT_ECDSA_P521_ALGORITHM,
++                            sizeof(BCRYPT_ECDSA_P521_ALGORITHM));
++        set_object_property(&key->obj, NCRYPT_ALGORITHM_GROUP_PROPERTY, (BYTE *)BCRYPT_ECDSA_ALGORITHM,
++                            sizeof(BCRYPT_ECDSA_ALGORITHM));
+         break;
+ 
+     default:
+@@ -156,48 +241,54 @@ static struct object *create_key_object(enum algid algid, NCRYPT_PROV_HANDLE pro
+     }
+ 
+     dw_value = 0;
+-    set_object_property(object, NCRYPT_EXPORT_POLICY_PROPERTY, (BYTE *)&dw_value, sizeof(dw_value));
++    set_object_property(&key->obj, NCRYPT_EXPORT_POLICY_PROPERTY, (BYTE *)&dw_value, sizeof(dw_value));
+     dw_value = NCRYPT_ALLOW_ALL_USAGES;
+-    set_object_property(object, NCRYPT_KEY_USAGE_PROPERTY, (BYTE *)&dw_value, sizeof(dw_value));
++    set_object_property(&key->obj, NCRYPT_KEY_USAGE_PROPERTY, (BYTE *)&dw_value, sizeof(dw_value));
+     dw_value = 0;
+-    set_object_property(object, NCRYPT_KEY_TYPE_PROPERTY, (BYTE *)&dw_value, sizeof(dw_value));
+-    set_object_property(object, NCRYPT_PROVIDER_HANDLE_PROPERTY, (BYTE *)&provider, sizeof(provider));
+-    return object;
++    set_object_property(&key->obj, NCRYPT_KEY_TYPE_PROPERTY, (BYTE *)&dw_value, sizeof(dw_value));
++    provider_addref(provider);
++    set_object_property(&key->obj, NCRYPT_PROVIDER_HANDLE_PROPERTY, (BYTE *)&provider, sizeof(provider));
++    return key;
+ }
+ 
+-SECURITY_STATUS WINAPI NCryptCreatePersistedKey(NCRYPT_PROV_HANDLE provider, NCRYPT_KEY_HANDLE *key,
++SECURITY_STATUS WINAPI NCryptCreatePersistedKey(NCRYPT_PROV_HANDLE provider, NCRYPT_KEY_HANDLE *handle,
+                                                 const WCHAR *algid, const WCHAR *name, DWORD keyspec, DWORD flags)
+ {
+-    struct object *object;
++    struct key *key;
++    DWORD bitlen;
++    NTSTATUS status;
++    BCRYPT_ALG_HANDLE alg;
+ 
+-    TRACE("(%#Ix, %p, %s, %s, %#lx, %#lx)\n", provider, key, wine_dbgstr_w(algid),
+-          wine_dbgstr_w(name), keyspec, flags);
++    TRACE("(%#Ix, %p, %s, %s, %#lx, %#lx)\n", provider, handle, wine_dbgstr_w(algid), wine_dbgstr_w(name),
++          keyspec, flags);
+ 
+     if (!provider) return NTE_INVALID_HANDLE;
+     if (!algid) return HRESULT_FROM_WIN32(RPC_X_NULL_REF_POINTER);
+     if (name) FIXME("Persistent keys are not supported\n");
+ 
+-    if (!lstrcmpiW(algid, BCRYPT_RSA_ALGORITHM))
++    if (!wcsicmp(algid, BCRYPT_RSA_ALGORITHM))
+     {
+-        NTSTATUS status;
+-        DWORD default_bitlen = 1024;
+-
+-        if (!(object = create_key_object(RSA, provider)))
+-        {
+-            ERR("Error allocating memory\n");
+-            return NTE_NO_MEMORY;
+-        }
+-
+-        status = BCryptGenerateKeyPair(BCRYPT_RSA_ALG_HANDLE, &object->key.bcrypt_key, default_bitlen, 0);
+-        if (status != STATUS_SUCCESS)
+-        {
+-            ERR("Error generating key pair %#lx\n", status);
+-            free(object);
+-            return map_ntstatus(status);
+-        }
+-
+-        set_object_property(object, NCRYPT_LENGTH_PROPERTY, (BYTE *)&default_bitlen, sizeof(default_bitlen));
+-        set_object_property(object, BCRYPT_PUBLIC_KEY_LENGTH, (BYTE *)&default_bitlen, sizeof(default_bitlen));
++        if (!(key = create_key_object(RSA, provider))) return NTE_NO_MEMORY;
++        alg = BCRYPT_RSA_ALG_HANDLE;
++        bitlen = 1024;
++    }
++    else if (!wcsicmp(algid, BCRYPT_ECDSA_P256_ALGORITHM))
++    {
++        if (!(key = create_key_object(ECDSA_P256, provider))) return NTE_NO_MEMORY;
++        alg = BCRYPT_ECDSA_P256_ALG_HANDLE;
++        bitlen = 256;
++    }
++    else if (!wcsicmp(algid, BCRYPT_ECDSA_P384_ALGORITHM))
++    {
++        if (!(key = create_key_object(ECDSA_P384, provider))) return NTE_NO_MEMORY;
++        alg = BCRYPT_ECDSA_P384_ALG_HANDLE;
++        bitlen = 384;
++    }
++    else if (!wcsicmp(algid, BCRYPT_ECDSA_P521_ALGORITHM))
++    {
++        if (!(key = create_key_object(ECDSA_P521, provider))) return NTE_NO_MEMORY;
++        alg = BCRYPT_ECDSA_P521_ALG_HANDLE;
++        bitlen = 521;
+     }
+     else
+     {
+@@ -205,16 +296,30 @@ SECURITY_STATUS WINAPI NCryptCreatePersistedKey(NCRYPT_PROV_HANDLE provider, NCR
+         return NTE_NOT_SUPPORTED;
+     }
+ 
+-    *key = (NCRYPT_KEY_HANDLE)object;
++    if ((status = BCryptGenerateKeyPair(alg, &key->handle, bitlen, 0)))
++    {
++        free(key);
++        return map_ntstatus(status);
++    }
++    set_object_property(&key->obj, NCRYPT_LENGTH_PROPERTY, (BYTE *)&bitlen, sizeof(bitlen));
++    set_object_property(&key->obj, BCRYPT_PUBLIC_KEY_LENGTH, (BYTE *)&bitlen, sizeof(bitlen));
++
++    *handle = (NCRYPT_KEY_HANDLE)key;
+     return ERROR_SUCCESS;
+ }
+ 
+-SECURITY_STATUS WINAPI NCryptDecrypt(NCRYPT_KEY_HANDLE key, BYTE *input, DWORD insize, void *padding,
+-                                     BYTE *output, DWORD outsize, DWORD *result, DWORD flags)
++SECURITY_STATUS WINAPI NCryptDecrypt(NCRYPT_KEY_HANDLE handle, BYTE *input, DWORD insize, void *padding, BYTE *output,
++                                     DWORD outsize, DWORD *result, DWORD flags)
+ {
+-    FIXME("(%#Ix, %p, %lu, %p, %p, %lu, %p, %#lx): stub\n", key, input, insize, padding,
+-          output, outsize, result, flags);
+-    return NTE_NOT_SUPPORTED;
++    struct key *key = (struct key *)handle;
++    NTSTATUS status;
++
++    TRACE("(%#Ix, %p, %lu, %p, %p, %lu, %p, %#lx)\n", handle, input, insize, padding, output, outsize, result, flags);
++
++    if (key->obj.type != KEY) return NTE_INVALID_HANDLE;
++
++    status = BCryptDecrypt(key->handle, input, insize, padding, NULL, 0, output, outsize, result, flags);
++    return map_ntstatus(status);
+ }
+ 
+ SECURITY_STATUS WINAPI NCryptDeleteKey(NCRYPT_KEY_HANDLE key, DWORD flags)
+@@ -223,31 +328,23 @@ SECURITY_STATUS WINAPI NCryptDeleteKey(NCRYPT_KEY_HANDLE key, DWORD flags)
+     return NTE_NOT_SUPPORTED;
+ }
+ 
+-SECURITY_STATUS WINAPI NCryptEncrypt(NCRYPT_KEY_HANDLE key, BYTE *input, DWORD insize, void *padding,
+-                                     BYTE *output, DWORD outsize, DWORD *result, DWORD flags)
++SECURITY_STATUS WINAPI NCryptEncrypt(NCRYPT_KEY_HANDLE handle, BYTE *input, DWORD insize, void *padding, BYTE *output,
++                                     DWORD outsize, DWORD *result, DWORD flags)
+ {
+-    struct object *key_object = (struct object *)key;
++    struct key *key = (struct key *)handle;
++    NTSTATUS status;
+ 
+-    TRACE("(%#Ix, %p, %lu, %p, %p, %lu, %p, %#lx)\n", key, input, insize, padding,
+-          output, outsize, result, flags);
++    TRACE("(%#Ix, %p, %lu, %p, %p, %lu, %p, %#lx)\n", handle, input, insize, padding, output, outsize, result, flags);
+ 
+-    if (flags & ~(NCRYPT_NO_PADDING_FLAG | NCRYPT_PAD_OAEP_FLAG
+-                | NCRYPT_PAD_PKCS1_FLAG | NCRYPT_SILENT_FLAG))
++    if (flags & ~(NCRYPT_NO_PADDING_FLAG | NCRYPT_PAD_OAEP_FLAG | NCRYPT_PAD_PKCS1_FLAG | NCRYPT_SILENT_FLAG))
+     {
+         FIXME("Flags %lx not supported\n", flags);
+         return NTE_BAD_FLAGS;
+     }
++    if (key->obj.type != KEY) return NTE_INVALID_HANDLE;
+ 
+-    if (flags & NCRYPT_NO_PADDING_FLAG || flags & NCRYPT_PAD_OAEP_FLAG)
+-    {
+-        FIXME("No padding and oaep padding not supported\n");
+-        return NTE_NOT_SUPPORTED;
+-    }
+-
+-    if (key_object->type != KEY) return NTE_INVALID_HANDLE;
+-
+-    return map_ntstatus(BCryptEncrypt(key_object->key.bcrypt_key, input, insize, padding,
+-                                      NULL, 0, output, outsize, result, flags));
++    status = BCryptEncrypt(key->handle, input, insize, padding, NULL, 0, output, outsize, result, flags);
++    return map_ntstatus(status);
+ }
+ 
+ SECURITY_STATUS WINAPI NCryptEnumAlgorithms(NCRYPT_PROV_HANDLE provider, DWORD alg_ops,
+@@ -266,25 +363,25 @@ SECURITY_STATUS WINAPI NCryptEnumKeys(NCRYPT_PROV_HANDLE provider, const WCHAR *
+ 
+ SECURITY_STATUS WINAPI NCryptFinalizeKey(NCRYPT_KEY_HANDLE handle, DWORD flags)
+ {
+-    struct object *object = (struct object *)handle;
++    struct key *key = (struct key *)handle;
+     DWORD key_length;
+     struct object_property *prop;
+     NTSTATUS status;
+ 
+     TRACE("(%#Ix, %#lx)\n", handle, flags);
+ 
+-    if (!object || object->type != KEY) return NTE_INVALID_HANDLE;
++    if (!key || key->obj.type != KEY) return NTE_INVALID_HANDLE;
+ 
+-    if (!(prop = get_object_property(object, NCRYPT_LENGTH_PROPERTY))) return NTE_INVALID_HANDLE;
++    if (!(prop = get_object_property(&key->obj, NCRYPT_LENGTH_PROPERTY))) return NTE_INVALID_HANDLE;
+     key_length = *(DWORD *)prop->value;
+-    status = BCryptSetProperty(object->key.bcrypt_key, BCRYPT_KEY_LENGTH, (UCHAR *)&key_length, sizeof(key_length), 0);
++    status = BCryptSetProperty(key->handle, BCRYPT_KEY_LENGTH, (UCHAR *)&key_length, sizeof(key_length), 0);
+     if (status != STATUS_SUCCESS)
+     {
+         ERR("Error setting key length property\n");
+         return map_ntstatus(status);
+     }
+ 
+-    status = BCryptFinalizeKeyPair(object->key.bcrypt_key, 0);
++    status = BCryptFinalizeKeyPair(key->handle, 0);
+     if (status != STATUS_SUCCESS)
+     {
+         ERR("Error finalizing key pair\n");
+@@ -300,11 +397,6 @@ SECURITY_STATUS WINAPI NCryptFreeBuffer(PVOID buf)
+     return NTE_NOT_SUPPORTED;
+ }
+ 
+-static SECURITY_STATUS free_key_object(struct key *key)
+-{
+-    return map_ntstatus( BCryptDestroyKey(key->bcrypt_key) );
+-}
+-
+ SECURITY_STATUS WINAPI NCryptFreeObject(NCRYPT_HANDLE handle)
+ {
+     struct object *object = (struct object *)handle;
+@@ -323,10 +415,12 @@ SECURITY_STATUS WINAPI NCryptFreeObject(NCRYPT_HANDLE handle)
+     {
+     case KEY:
+     {
+-        if ((ret = free_key_object(&object->key))) return ret;
++        struct key *key = (struct key *)object;
++        if ((ret = map_ntstatus( BCryptDestroyKey(key->handle) ))) return ret;
+         break;
+     }
+-    case STORAGE_PROVIDER:
++    case PROVIDER:
++        if (InterlockedDecrement(&object->refs)) return 0;
+         break;
+ 
+     default:
+@@ -336,6 +430,9 @@ SECURITY_STATUS WINAPI NCryptFreeObject(NCRYPT_HANDLE handle)
+ 
+     for (i = 0; i < object->num_properties; i++)
+     {
++        if (!wcscmp(object->properties[i].key, NCRYPT_PROVIDER_HANDLE_PROPERTY))
++            NCryptFreeObject(*(NCRYPT_HANDLE *)object->properties[i].value);
++
+         free(object->properties[i].key);
+         free(object->properties[i].value);
+     }
+@@ -361,6 +458,8 @@ SECURITY_STATUS WINAPI NCryptGetProperty(NCRYPT_HANDLE handle, const WCHAR *name
+     if (outsize < property->value_size) return NTE_BUFFER_TOO_SMALL;
+ 
+     memcpy(output, property->value, property->value_size);
++    if (!wcscmp(name, NCRYPT_PROVIDER_HANDLE_PROPERTY))
++        provider_addref(*(NCRYPT_PROV_HANDLE*)property->value);
+     return ERROR_SUCCESS;
+ }
+ 
+@@ -369,7 +468,10 @@ SECURITY_STATUS WINAPI NCryptImportKey(NCRYPT_PROV_HANDLE provider, NCRYPT_KEY_H
+                                        BYTE *data, DWORD datasize, DWORD flags)
+ {
+     BCRYPT_KEY_BLOB *header = (BCRYPT_KEY_BLOB *)data;
+-    struct object *object;
++    struct key *key;
++    NTSTATUS status;
++    ULONG bitlen, i;
++    BCRYPT_ALG_HANDLE alg;
+ 
+     TRACE("(%#Ix, %#Ix, %s, %p, %p, %p, %lu, %#lx)\n", provider, decrypt_key, wine_dbgstr_w(type),
+           params, handle, data, datasize, flags);
+@@ -381,8 +483,8 @@ SECURITY_STATUS WINAPI NCryptImportKey(NCRYPT_PROV_HANDLE provider, NCRYPT_KEY_H
+     }
+     if (params)
+     {
+-        FIXME("Parameter information not implemented\n");
+-        return NTE_NOT_SUPPORTED;
++        for (i = 0; i < params->cBuffers; i++)
++            FIXME("unsupported parameter %lu\n", params->pBuffers[i].BufferType);
+     }
+     if (flags == NCRYPT_SILENT_FLAG)
+     {
+@@ -393,32 +495,42 @@ SECURITY_STATUS WINAPI NCryptImportKey(NCRYPT_PROV_HANDLE provider, NCRYPT_KEY_H
+         WARN("Invalid flags %#lx\n", flags);
+         return NTE_BAD_FLAGS;
+     }
++    if (!header) return NTE_INVALID_PARAMETER;
+ 
+-    switch(header->Magic)
++    switch (header->Magic)
+     {
+     case BCRYPT_RSAFULLPRIVATE_MAGIC:
+     case BCRYPT_RSAPRIVATE_MAGIC:
+     case BCRYPT_RSAPUBLIC_MAGIC:
+     {
+-        NTSTATUS status;
+         BCRYPT_RSAKEY_BLOB *rsablob = (BCRYPT_RSAKEY_BLOB *)data;
+-
+-        if (!(object = create_key_object(RSA, provider)))
+-        {
+-            ERR("Error allocating memory\n");
+-            return NTE_NO_MEMORY;
+-        }
+-
+-        status = BCryptImportKeyPair(BCRYPT_RSA_ALG_HANDLE, NULL, type, &object->key.bcrypt_key, data, datasize, 0);
+-        if (status != STATUS_SUCCESS)
+-        {
+-            WARN("Error importing key pair %#lx\n", status);
+-            free(object);
+-            return map_ntstatus(status);
+-        }
+-
+-        set_object_property(object, NCRYPT_LENGTH_PROPERTY, (BYTE *)&rsablob->BitLength, sizeof(rsablob->BitLength));
+-        set_object_property(object, BCRYPT_PUBLIC_KEY_LENGTH, (BYTE *)&rsablob->BitLength, sizeof(rsablob->BitLength));
++        if (!(key = create_key_object(RSA, provider))) return NTE_NO_MEMORY;
++        alg = BCRYPT_RSA_ALG_HANDLE;
++        bitlen = rsablob->BitLength;
++        break;
++    }
++    case BCRYPT_ECDSA_PUBLIC_P256_MAGIC:
++    case BCRYPT_ECDSA_PRIVATE_P256_MAGIC:
++    {
++        if (!(key = create_key_object(ECDSA_P256, provider))) return NTE_NO_MEMORY;
++        alg = BCRYPT_ECDSA_P256_ALG_HANDLE;
++        bitlen = 256;
++        break;
++    }
++    case BCRYPT_ECDSA_PUBLIC_P384_MAGIC:
++    case BCRYPT_ECDSA_PRIVATE_P384_MAGIC:
++    {
++        if (!(key = create_key_object(ECDSA_P384, provider))) return NTE_NO_MEMORY;
++        alg = BCRYPT_ECDSA_P384_ALG_HANDLE;
++        bitlen = 384;
++        break;
++    }
++    case BCRYPT_ECDSA_PUBLIC_P521_MAGIC:
++    case BCRYPT_ECDSA_PRIVATE_P521_MAGIC:
++    {
++        if (!(key = create_key_object(ECDSA_P521, provider))) return NTE_NO_MEMORY;
++        alg = BCRYPT_ECDSA_P521_ALG_HANDLE;
++        bitlen = 521;
+         break;
+     }
+     default:
+@@ -426,17 +538,26 @@ SECURITY_STATUS WINAPI NCryptImportKey(NCRYPT_PROV_HANDLE provider, NCRYPT_KEY_H
+         return NTE_INVALID_PARAMETER;
+     }
+ 
+-    *handle = (NCRYPT_KEY_HANDLE)object;
++    if ((status = BCryptImportKeyPair(alg, NULL, type, &key->handle, data, datasize, 0)))
++    {
++        free(key);
++        return map_ntstatus(status);
++    }
++
++    set_object_property(&key->obj, NCRYPT_LENGTH_PROPERTY, (BYTE *)&bitlen, sizeof(bitlen));
++    set_object_property(&key->obj, BCRYPT_PUBLIC_KEY_LENGTH, (BYTE *)&bitlen, sizeof(bitlen));
++
++    *handle = (NCRYPT_KEY_HANDLE)key;
+     return ERROR_SUCCESS;
+ }
+ 
+-SECURITY_STATUS WINAPI NCryptExportKey(NCRYPT_KEY_HANDLE key, NCRYPT_KEY_HANDLE encrypt_key, const WCHAR *type,
++SECURITY_STATUS WINAPI NCryptExportKey(NCRYPT_KEY_HANDLE handle, NCRYPT_KEY_HANDLE encrypt_key, const WCHAR *type,
+                                        NCryptBufferDesc *params, BYTE *output, DWORD output_len, DWORD *ret_len,
+                                        DWORD flags)
+ {
+-    struct object *object = (struct object *)key;
++    struct key *key = (struct key *)handle;
+ 
+-    TRACE("(%#Ix, %#Ix, %s, %p, %p, %lu, %p, %#lx)\n", key, encrypt_key, wine_dbgstr_w(type), params, output,
++    TRACE("(%#Ix, %#Ix, %s, %p, %p, %lu, %p, %#lx)\n", handle, encrypt_key, wine_dbgstr_w(type), params, output,
+           output_len, ret_len, flags);
+ 
+     if (encrypt_key)
+@@ -454,7 +575,7 @@ SECURITY_STATUS WINAPI NCryptExportKey(NCRYPT_KEY_HANDLE key, NCRYPT_KEY_HANDLE
+         FIXME("Silent flag not implemented\n");
+     }
+ 
+-    return map_ntstatus(BCryptExportKey(object->key.bcrypt_key, NULL, type, output, output_len, ret_len, 0));
++    return map_ntstatus(BCryptExportKey(key->handle, NULL, type, output, output_len, ret_len, 0));
+ }
+ 
+ SECURITY_STATUS WINAPI NCryptIsAlgSupported(NCRYPT_PROV_HANDLE provider, const WCHAR *algid, DWORD flags)
+@@ -516,18 +637,18 @@ SECURITY_STATUS WINAPI NCryptOpenKey(NCRYPT_PROV_HANDLE provider, NCRYPT_KEY_HAN
+     return NTE_NOT_SUPPORTED;
+ }
+ 
+-SECURITY_STATUS WINAPI NCryptOpenStorageProvider(NCRYPT_PROV_HANDLE *provider, const WCHAR *name, DWORD flags)
++SECURITY_STATUS WINAPI NCryptOpenStorageProvider(NCRYPT_PROV_HANDLE *handle, const WCHAR *name, DWORD flags)
+ {
+-    struct object *object;
++    struct provider *provider;
+ 
+-    FIXME("(%p, %s, %#lx): stub\n", provider, wine_dbgstr_w(name), flags);
++    FIXME("(%p, %s, %#lx): stub\n", handle, wine_dbgstr_w(name), flags);
+ 
+-    if (!(object = allocate_object(STORAGE_PROVIDER)))
++    if (!(provider = allocate_provider()))
+     {
+         ERR("Error allocating memory.\n");
+         return NTE_NO_MEMORY;
+     }
+-    *provider = (NCRYPT_PROV_HANDLE)object;
++    *handle = (NCRYPT_PROV_HANDLE)provider;
+     return ERROR_SUCCESS;
+ }
+ 
+@@ -539,41 +660,41 @@ SECURITY_STATUS WINAPI NCryptSetProperty(NCRYPT_HANDLE handle, const WCHAR *name
+     if (flags) FIXME("flags %#lx not supported\n", flags);
+ 
+     if (!object) return NTE_INVALID_HANDLE;
++    if (!wcscmp(name, NCRYPT_PROVIDER_HANDLE_PROPERTY)) return NTE_NOT_SUPPORTED;
+     return set_object_property(object, name, input, insize);
+ }
+ 
+ SECURITY_STATUS WINAPI NCryptSignHash(NCRYPT_KEY_HANDLE handle, void *padding, BYTE *value, DWORD value_len,
+                                       BYTE *sig, DWORD sig_len, DWORD *ret_len, DWORD flags)
+ {
+-    struct object *object = (struct object *)handle;
++    struct key *key = (struct key *)handle;
+ 
+     TRACE("(%#Ix, %p, %p, %lu, %p, %lu, %#lx)\n", handle, padding, value, value_len, sig, sig_len, flags);
+     if (flags & NCRYPT_SILENT_FLAG) FIXME("Silent flag not implemented\n");
+ 
+-    if (!object || object->type != KEY) return NTE_INVALID_HANDLE;
++    if (!key || key->obj.type != KEY) return NTE_INVALID_HANDLE;
+ 
+-    return map_ntstatus(BCryptSignHash(object->key.bcrypt_key, padding, value, value_len, sig, sig_len,
+-                                       ret_len, flags & ~NCRYPT_SILENT_FLAG));
++    return map_ntstatus(BCryptSignHash(key->handle, padding, value, value_len, sig, sig_len, ret_len,
++                                       flags & ~NCRYPT_SILENT_FLAG));
+ }
+ 
+ SECURITY_STATUS WINAPI NCryptVerifySignature(NCRYPT_KEY_HANDLE handle, void *padding, BYTE *hash, DWORD hash_size,
+                                              BYTE *signature, DWORD signature_size, DWORD flags)
+ {
+-    struct object *key_object = (struct object *)handle;
++    struct key *key = (struct key *)handle;
+ 
+     TRACE("(%#Ix, %p, %p, %lu, %p, %lu, %#lx)\n", handle, padding, hash, hash_size, signature,
+           signature_size, flags);
+ 
+     if (!hash_size || !signature_size) return NTE_INVALID_PARAMETER;
+     if (!hash || !signature) return HRESULT_FROM_WIN32(RPC_X_NULL_REF_POINTER);
+-    if (!handle || key_object->type != KEY) return NTE_INVALID_HANDLE;
++    if (!handle || key->obj.type != KEY) return NTE_INVALID_HANDLE;
+ 
+-    if (key_object->key.algid < RSA)
++    if (key->algid < RSA)
+     {
+         FIXME("Symmetric keys not supported.\n");
+         return NTE_NOT_SUPPORTED;
+     }
+ 
+-    return map_ntstatus(BCryptVerifySignature(key_object->key.bcrypt_key, padding, hash, hash_size, signature,
+-                                              signature_size, flags));
++    return map_ntstatus(BCryptVerifySignature(key->handle, padding, hash, hash_size, signature, signature_size, flags));
+ }
+diff --git a/dlls/ncrypt/ncrypt_internal.h b/dlls/ncrypt/ncrypt_internal.h
+deleted file mode 100644
+index effb75d..0000000
+--- a/dlls/ncrypt/ncrypt_internal.h
++++ /dev/null
+@@ -1,64 +0,0 @@
+-/*
+- * Copyright (c) 2021 Santino Mazza
+- *
+- * This library is free software; you can redistribute it and/or
+- * modify it under the terms of the GNU Lesser General Public
+- * License as published by the Free Software Foundation; either
+- * version 2.1 of the License, or (at your option) any later version.
+- *
+- * This library is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+- * Lesser General Public License for more details.
+- *
+- * You should have received a copy of the GNU Lesser General Public
+- * License along with this library; if not, write to the Free Software
+- * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+- */
+-
+-#include <bcrypt.h>
+-
+-enum algid
+-{
+-    /* symmetric */
+-    AES,
+-    /* asymmetric */
+-    RSA,
+-    DSA,
+-    ECDSA,
+-};
+-
+-struct key
+-{
+-    enum algid algid;
+-    BCRYPT_KEY_HANDLE bcrypt_key;
+-};
+-
+-struct storage_provider
+-{
+-};
+-
+-enum object_type
+-{
+-    KEY,
+-    STORAGE_PROVIDER,
+-};
+-
+-struct object_property
+-{
+-    WCHAR *key;
+-    DWORD value_size;
+-    void *value;
+-};
+-
+-struct object
+-{
+-    enum object_type type;
+-    DWORD num_properties;
+-    struct object_property *properties;
+-    union
+-    {
+-        struct key key;
+-        struct storage_provider storage_provider;
+-    };
+-};
+diff --git a/dlls/ncrypt/tests/ncrypt.c b/dlls/ncrypt/tests/ncrypt.c
+index f5dae64..0390022 100644
+--- a/dlls/ncrypt/tests/ncrypt.c
++++ b/dlls/ncrypt/tests/ncrypt.c
+@@ -193,8 +193,13 @@ static void check_property(int line, NCRYPT_KEY_HANDLE key, const struct expecte
+         ok_(__FILE__, line)(ret == property->expected_status || broken(ret == property->broken_status),
+                             "got unexpected return value %#lx\n", ret);
+         if (ret == ERROR_SUCCESS)
++        {
+             ok_(__FILE__, line)(size == property->expected_size, "got unexpected size %lu\n", size);
+ 
++            if (!wcscmp(property->name, NCRYPT_PROVIDER_HANDLE_PROPERTY))
++                NCryptFreeObject((NCRYPT_HANDLE)buffer);
++        }
++
+         goto done;
+     }
+ 
+@@ -299,6 +304,8 @@ static void test_key_import_rsa(void)
+ {
+     NCRYPT_PROV_HANDLE prov;
+     NCRYPT_KEY_HANDLE key;
++    NCryptBuffer buf;
++    NCryptBufferDesc desc;
+     SECURITY_STATUS ret;
+ 
+     prov = 0;
+@@ -325,6 +332,9 @@ static void test_key_import_rsa(void)
+                           sizeof(invalid_rsa_key_blob), 0);
+     ok(ret == NTE_INVALID_PARAMETER, "got %#lx\n", ret);
+ 
++    ret = NCryptImportKey(prov, 0, BCRYPT_PUBLIC_KEY_BLOB, NULL, &key, NULL, 0, 0);
++    ok(ret == NTE_INVALID_PARAMETER, "got %#lx\n", ret);
++
+     key = 0;
+     ret = NCryptImportKey(prov, 0, BCRYPT_PUBLIC_KEY_BLOB, NULL, &key, rsa_key_blob_with_invalid_bit_length,
+                           sizeof(rsa_key_blob_with_invalid_bit_length), 0);
+@@ -342,6 +352,15 @@ static void test_key_import_rsa(void)
+     ret = NCryptImportKey(prov, 0, BCRYPT_PUBLIC_KEY_BLOB, NULL, &key, rsa_key_blob, sizeof(rsa_key_blob) + 1, 0);
+     ok(ret == NTE_BAD_DATA, "got %#lx\n", ret);
+ 
++    buf.cbBuffer   = sizeof(L"winetestkey");
++    buf.BufferType = NCRYPTBUFFER_PKCS_KEY_NAME;
++    buf.pvBuffer   = (void *)L"winetestkey";
++    desc.ulVersion = NCRYPTBUFFER_VERSION;
++    desc.cBuffers  = 1;
++    desc.pBuffers  = &buf;
++    ret = NCryptImportKey(prov, 0, BCRYPT_PUBLIC_KEY_BLOB, &desc, &key, rsa_key_blob, sizeof(rsa_key_blob), 0);
++    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
++    NCryptDeleteKey(key, 0);
+     NCryptFreeObject(prov);
+ }
+ 
+@@ -439,6 +458,9 @@ static void test_set_property(void)
+     ret = NCryptSetProperty(key, NCRYPT_LENGTH_PROPERTY, (BYTE *)&keylength, sizeof(keylength), 0);
+     ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+ 
++    ret = NCryptSetProperty(key, NCRYPT_PROVIDER_HANDLE_PROPERTY, (BYTE *)&prov, sizeof(prov), 0);
++    ok(ret == NTE_NOT_SUPPORTED, "got %#lx\n", ret);
++
+     todo_wine
+     {
+     ret = NCryptSetProperty(key, NCRYPT_NAME_PROPERTY, (BYTE *)L"Key name", sizeof(L"Key name"), 0);
+@@ -754,8 +776,6 @@ static void test_NCryptEncrypt(void)
+     ok(ret == NTE_BAD_FLAGS, "got %lx\n", ret);
+ 
+     /* Test no padding with RSA */
+-    todo_wine
+-    {
+     ret = NCryptEncrypt(key, data_to_encrypt, sizeof(data_to_encrypt), NULL, NULL, 0, &output_size,
+                         NCRYPT_NO_PADDING_FLAG);
+     ok(ret == ERROR_SUCCESS, "got %lx\n", ret);
+@@ -766,7 +786,6 @@ static void test_NCryptEncrypt(void)
+                         &output_size, NCRYPT_NO_PADDING_FLAG);
+     ok(ret == NTE_INVALID_PARAMETER, "got %lx\n", ret);
+     free(output_a);
+-    }
+ 
+     /* Test output RSA with PKCS1. PKCS1 should append a random padding to the data, so the output should be different
+      * with each call. */
+@@ -798,6 +817,37 @@ static void test_NCryptEncrypt(void)
+     NCryptFreeObject(prov);
+ }
+ 
++static void test_NCryptDecrypt(void)
++{
++    NCRYPT_PROV_HANDLE prov;
++    NCRYPT_KEY_HANDLE key;
++    SECURITY_STATUS ret;
++    BYTE encrypted[128], unencrypted[128];
++    DWORD size;
++
++    ret = NCryptOpenStorageProvider(&prov, NULL, 0);
++    ok(!ret, "got %lx\n", ret);
++    ret = NCryptCreatePersistedKey(prov, &key, BCRYPT_RSA_ALGORITHM, NULL, 0, 0);
++    ok(!ret, "got %lx\n", ret);
++    ret = NCryptFinalizeKey(key, 0);
++    ok(!ret, "got %lx\n", ret);
++
++    size = sizeof(encrypted);
++    memset(encrypted, 0, sizeof(encrypted));
++    ret = NCryptEncrypt(key, data_to_encrypt, sizeof(data_to_encrypt), NULL, encrypted, size, &size,
++                        NCRYPT_PAD_PKCS1_FLAG);
++    ok(!ret, "got %lx\n", ret);
++
++    size = sizeof(unencrypted);
++    memset(unencrypted, 0, sizeof(unencrypted));
++    ret = NCryptDecrypt(key, encrypted, sizeof(encrypted), NULL, unencrypted, size, &size, NCRYPT_PAD_PKCS1_FLAG);
++    ok(!ret, "got %lx\n", ret);
++    ok(!memcmp(unencrypted, data_to_encrypt, sizeof(data_to_encrypt)), "wrong data\n");
++
++    NCryptDeleteKey(key, 0);
++    NCryptFreeObject(prov);
++}
++
+ static void test_NCryptExportKey(void)
+ {
+     NCRYPT_PROV_HANDLE prov;
+@@ -818,14 +868,48 @@ static void test_NCryptExportKey(void)
+     size = 0;
+     ret = NCryptExportKey(key, 0, BCRYPT_RSAPRIVATE_BLOB, NULL, buffer, sizeof(buffer), &size, 0);
+     ok(ret == ERROR_SUCCESS, "got unexpected return value %lx\n", ret);
+-    ok(size == 283, "got unexpected size %#lx\n", size);
++    ok(size == 283, "got %lu\n", size);
+ 
+     size = 0;
+     ret = NCryptExportKey(key, 0, BCRYPT_RSAFULLPRIVATE_BLOB, NULL, buffer, sizeof(buffer), &size, 0);
+     ok(ret == ERROR_SUCCESS, "got unexpected return value %lx\n", ret);
+-    ok(size == 603, "got unexpected size %#lx\n", size);
++    ok(size == 603, "got %lu\n", size);
+ 
+-    NCryptFreeObject(key);
++    NCryptDeleteKey(key, 0);
++    NCryptFreeObject(prov);
++}
++
++static void test_NCryptImportKey(void)
++{
++    NCRYPT_PROV_HANDLE prov;
++    NCRYPT_KEY_HANDLE key, key2;
++    SECURITY_STATUS ret;
++    DWORD size;
++    BYTE buffer[256];
++
++    ret = NCryptOpenStorageProvider(&prov, NULL, 0);
++    ok(!ret, "got %#lx\n", ret);
++    ret = NCryptCreatePersistedKey(prov, &key, BCRYPT_ECDSA_P256_ALGORITHM, NULL, 0, 0);
++    ok(!ret, "got %#lx\n", ret);
++    ret = NCryptFinalizeKey(key, 0);
++    ok(!ret, "got %#lx\n", ret);
++
++    size = 0;
++    ret = NCryptExportKey(key, 0, BCRYPT_ECCPUBLIC_BLOB, NULL, buffer, sizeof(buffer), &size, 0);
++    ok(!ret, "got %#lx\n", ret);
++    ok(size == 72, "got %lu\n", size);
++
++    ret = NCryptImportKey(prov, 0, BCRYPT_ECCPUBLIC_BLOB, NULL, &key2, buffer, size, 0);
++    ok(!ret, "got %#lx\n", ret);
++
++    size = 0;
++    memset(buffer, 0, sizeof(buffer));
++    ret = NCryptGetProperty(key2, NCRYPT_ALGORITHM_GROUP_PROPERTY, buffer, sizeof(buffer), &size, 0);
++    ok(!ret, "got %#lx\n", ret);
++    ok(!wcscmp((const WCHAR *)buffer, L"ECDSA"), "got %s\n", wine_dbgstr_w((const WCHAR *)buffer));
++
++    NCryptDeleteKey(key, 0);
++    NCryptDeleteKey(key2, 0);
+     NCryptFreeObject(prov);
+ }
+ 
+@@ -840,5 +924,7 @@ START_TEST(ncrypt)
+     test_verify_signature();
+     test_NCryptIsAlgSupported();
+     test_NCryptEncrypt();
++    test_NCryptDecrypt();
+     test_NCryptExportKey();
++    test_NCryptImportKey();
+ }
+diff --git a/include/ncrypt.h b/include/ncrypt.h
+index 7a1769c..8a8f0f5 100644
+--- a/include/ncrypt.h
++++ b/include/ncrypt.h
+@@ -39,12 +39,33 @@ typedef struct _NCryptAlgorithmName {
+     DWORD dwFlags;
+ } NCryptAlgorithmName;
+ 
++#define NCRYPTBUFFER_EMPTY                          0
++#define NCRYPTBUFFER_DATA                           1
++#define NCRYPTBUFFER_PROTECTION_DESCRIPTOR_STRING   3
++#define NCRYPTBUFFER_PROTECTION_FLAGS               4
++#define NCRYPTBUFFER_SSL_CLIENT_RANDOM              20
++#define NCRYPTBUFFER_SSL_SERVER_RANDOM              21
++#define NCRYPTBUFFER_SSL_HIGHEST_VERSION            22
++#define NCRYPTBUFFER_SSL_CLEAR_KEY                  23
++#define NCRYPTBUFFER_SSL_KEY_ARG_DATA               24
++#define NCRYPTBUFFER_SSL_SESSION_HASH               25
++#define NCRYPTBUFFER_PKCS_OID                       40
++#define NCRYPTBUFFER_PKCS_ALG_OID                   41
++#define NCRYPTBUFFER_PKCS_ALG_PARAM                 42
++#define NCRYPTBUFFER_PKCS_ALG_ID                    43
++#define NCRYPTBUFFER_PKCS_ATTRS                     44
++#define NCRYPTBUFFER_PKCS_KEY_NAME                  45
++#define NCRYPTBUFFER_PKCS_SECRET                    46
++#define NCRYPTBUFFER_CERT_BLOB                      47
++
+ typedef struct _NCryptBuffer {
+     ULONG cbBuffer;
+     ULONG BufferType;
+     PVOID pvBuffer;
+ } NCryptBuffer, *PNCryptBuffer;
+ 
++#define NCRYPTBUFFER_VERSION    0
++
+ typedef struct _NCryptBufferDesc {
+     ULONG ulVersion;
+     ULONG cBuffers;
+@@ -84,7 +105,8 @@ typedef ULONG_PTR NCRYPT_SECRET_HANDLE;
+ #define NCRYPT_SCHANNEL_SIGNATURE_INTERFACE 0x00010003
+ #define NCRYPT_KEY_PROTECTION_INTERFACE     0x00010004
+ 
+-#define NCRYPT_SILENT_FLAG 0x00000040
++#define NCRYPT_MACHINE_KEY_FLAG     0x00000020
++#define NCRYPT_SILENT_FLAG          0x00000040
+ 
+ #define NCRYPT_NO_PADDING_FLAG 0x00000001
+ #define NCRYPT_PAD_PKCS1_FLAG  0x00000002
+@@ -139,10 +161,13 @@ typedef ULONG_PTR NCRYPT_SECRET_HANDLE;
+ SECURITY_STATUS WINAPI NCryptCreatePersistedKey(NCRYPT_PROV_HANDLE, NCRYPT_KEY_HANDLE *, const WCHAR *, const WCHAR *,
+                                                 DWORD, DWORD);
+ SECURITY_STATUS WINAPI NCryptDecrypt(NCRYPT_KEY_HANDLE, BYTE *, DWORD, void *, BYTE *, DWORD, DWORD *, DWORD);
++SECURITY_STATUS WINAPI NCryptDeleteKey(NCRYPT_KEY_HANDLE, DWORD);
+ SECURITY_STATUS WINAPI NCryptEncrypt(NCRYPT_KEY_HANDLE, BYTE *, DWORD, void *, BYTE *, DWORD, DWORD *, DWORD);
++SECURITY_STATUS WINAPI NCryptEnumKeys(NCRYPT_PROV_HANDLE, const WCHAR *, NCryptKeyName **, void **, DWORD);
+ SECURITY_STATUS WINAPI NCryptExportKey(NCRYPT_KEY_HANDLE, NCRYPT_KEY_HANDLE, const WCHAR *, NCryptBufferDesc *, BYTE *,
+                                        DWORD, DWORD *, DWORD);
+ SECURITY_STATUS WINAPI NCryptFinalizeKey(NCRYPT_KEY_HANDLE, DWORD);
++SECURITY_STATUS WINAPI NCryptFreeBuffer(void *);
+ SECURITY_STATUS WINAPI NCryptFreeObject(NCRYPT_HANDLE);
+ SECURITY_STATUS WINAPI NCryptGetProperty(NCRYPT_HANDLE, const WCHAR *, BYTE *, DWORD, DWORD *, DWORD);
+ SECURITY_STATUS WINAPI NCryptImportKey(NCRYPT_PROV_HANDLE, NCRYPT_KEY_HANDLE, const WCHAR *, NCryptBufferDesc *,

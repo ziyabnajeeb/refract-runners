@@ -1,10 +1,10 @@
 Subject: ws2_32: SIO_UDP_NETRESET, and IP_TTL on IPv6 sockets
 
 Two calls Windows accepts on a dual-stack UDP socket failed under Wine on
-macOS, and a program that needs them gives up on the socket. Forza Horizon
-5 (Steam) opens its Xbox Live socket (UDP 3074) as dual-stack IPv6, makes
-both, and on failure closes it and drops to offline mode silently, as
-reported by the fh5-d3dmetal-fix project.
+macOS, and a program that needs them gives up on the socket. A Steam game
+opens its Xbox Live socket (UDP 3074) as dual-stack IPv6, makes both, and
+on failure closes it and drops to offline mode silently, as a community
+D3DMetal project reported.
 
 - SIO_UDP_NETRESET (_WSAIOW(IOC_VENDOR, 15)) wasn't known at all, so it
   failed as unsupported. It is now accepted like SIO_UDP_CONNRESET, its
