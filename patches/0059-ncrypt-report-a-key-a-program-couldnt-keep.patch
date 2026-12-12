@@ -1,0 +1,87 @@
+Subject: ncrypt: report a key a program couldn't keep (Refract)
+
+Refract-only, not for upstream. When NCryptFinalizeKey can't store a persisted key, or
+NCryptOpenKey finds one it can't decrypt, the program's log gets a line
+"refract-secret:<TAB><program><TAB><call><TAB><status>" (printed whatever WINEDEBUG says, as the
+honest stubs' refract-stub lines are). Refract's diagnosis (data/diagnostics) then says which
+program couldn't save its sign-in. A key saved is marked with the program that saved it
+(value RefractProgram, the program's file name only), for the bottle's "Saved sign-ins".
+Applies on top of 0058.
+---
+--- a/dlls/ncrypt/main.c
++++ b/dlls/ncrypt/main.c
+@@ -20,6 +20,7 @@
+ 
+ #include <stdarg.h>
+ #include <stdlib.h>
++#include <string.h>
+ 
+ #include "ntstatus.h"
+ #define WIN32_NO_STATUS
+@@ -316,6 +317,43 @@
+     return ret;
+ }
+ 
++/* Refract: a key a program couldn't keep, or kept but can't read back, is said in the program's
++ * log (refract-secret:), as the honest stubs say what they don't do; Refract's diagnosis then
++ * names the program ("couldn't save its sign-in"). */
++static const char *program_name(char *path, DWORD size)
++{
++    DWORD len = GetModuleFileNameA(NULL, path, size);
++    char *name;
++
++    path[len < size ? len : size - 1] = 0;
++    name = strrchr(path, '\\');
++    return name ? name + 1 : path;
++}
++
++static void report_secret_failure(const char *call, SECURITY_STATUS status)
++{
++    char path[MAX_PATH];
++
++    MESSAGE("refract-secret:\t%s\t%s\t%#lx\n", program_name(path, sizeof(path)), call, (unsigned long)status);
++}
++
++/* Refract: which program saved the key (RefractProgram), so the bottle's "Saved sign-ins" can name
++ * it; never anything about the account. Windows keeps no such value; the upstream patch doesn't. */
++static void record_secret_owner(const struct key *key)
++{
++    char path[MAX_PATH];
++    const char *name = program_name(path, sizeof(path));
++    HKEY store, hkey;
++
++    if (!(store = open_key_store(key->flags, FALSE))) return;
++    if (!RegOpenKeyExW(store, key->name, 0, KEY_SET_VALUE, &hkey))
++    {
++        RegSetValueExA(hkey, "RefractProgram", 0, REG_SZ, (const BYTE *)name, strlen(name) + 1);
++        RegCloseKey(hkey);
++    }
++    RegCloseKey(store);
++}
++
+ /* Writes a persisted key: its algorithm, and its private blob encrypted with DPAPI. */
+ static SECURITY_STATUS save_key(struct key *key)
+ {
+@@ -523,7 +561,13 @@
+         return map_ntstatus(status);
+     }
+ 
+-    if (key->name) return save_key(key);
++    if (key->name)
++    {
++        SECURITY_STATUS ret = save_key(key);
++        if (ret) report_secret_failure("NCryptFinalizeKey", ret);
++        else record_secret_owner(key);
++        return ret;
++    }
+     return ERROR_SUCCESS;
+ }
+ 
+@@ -806,6 +850,7 @@
+     if (!CryptUnprotectData(&sealed, NULL, NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &plain))
+     {
+         WARN("could not decrypt key %s: %lu\n", wine_dbgstr_w(name), GetLastError());
++        report_secret_failure("NCryptOpenKey", NTE_BAD_KEYSET);
+         free(sealed.pbData);
+         return NTE_BAD_KEYSET;
+     }

@@ -1,0 +1,1742 @@
+Subject: ws2_32, server, ntdll: AF_UNIX sockets, from Wine-Staging's ws2_32-af_unix (Refract)
+
+Windows 10 1803+ has AF_UNIX stream sockets bound to a file path; Wine has none (bug 52568), so
+socket(AF_UNIX) fails with WSAEAFNOSUPPORT. Millennium (Steam's client modding framework) opens
+one for its message server at Steam start and its plugin hosts use them too: Steam terminated.
+
+This is Wine-Staging's patchset ws2_32-af_unix (18 patches; staging master, 2026-12-05; authors
+in each staging patch: Ally Sommers and others), ported to CrossOver 26.3:
+- 0001-0004 (server/fd.c: deleting socket files, socket files as reparse points) rewritten for
+  CrossOver's open_fd, which has the older open/EISDIR-retry shape; same behaviour, plus one
+  fix: an open that fails with EOPNOTSUPP/ENXIO on a file that isn't a socket now fails as
+  before (staging fell through with no fd and no error).
+- 0016: CrossOver's afd.h lacks upstream's ioctls 305-311; IOCTL_AFD_WINE_GETPEERPID keeps 312.
+- 0005-0015, 0017, 0018 unchanged.
+On macOS, sun_path holds 104 bytes: the server binds and connects from the socket's folder with
+the file name only, so bottle-length paths work; a file name over the limit fails with WSAEINVAL;
+abstract (empty-path) connects fail with WSAEINVAL as on Windows. Applies to every program on
+the runner that uses AF_UNIX sockets. Drop when the runner's Wine has AF_UNIX support.
+---
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -2019,22 +2019,78 @@
+ 
+         if (fd->unix_fd == -1)
+         {
++            int open_errno = errno;
++
+             /* check for trailing slash on file path */
+             if ((errno == ENOENT || (errno == ENOTDIR && !(options & FILE_DIRECTORY_FILE))) && name[strlen(name) - 1] == '/')
++            {
+                 set_error( STATUS_OBJECT_NAME_INVALID );
++                goto error;
++            }
++
++            /* POSIX requires that open(2) throws EOPNOTSUPP when `path` is a Unix
++             * socket. BSD throws EOPNOTSUPP in this case and the additional case of
++             * O_SHLOCK or O_EXLOCK being passed when `path` resides on a filesystem
++             * without lock support. Contrary to POSIX, Linux returns ENXIO in this
++             * case, so we also check that error code here.
++             */
++            if (open_errno == EOPNOTSUPP || open_errno == ENXIO)
++            {
++                if (stat( name, &st ))
++                {
++                    file_set_error();
++                    goto error;
++                }
++
++                errno = open_errno;
++
++                if (!S_ISSOCK(st.st_mode))
++                {
++                    /* Refract: not a socket file; fail as before (staging fell through here) */
++                    file_set_error();
++                    goto error;
++                }
++                /* Windows exposes a bound AF_UNIX socket as a reparse point: opening it
++                 * without FILE_OPEN_REPARSE_POINT fails with STATUS_IO_REPARSE_TAG_NOT_HANDLED,
++                 * and with the flag it yields a handle that only carries metadata, which is
++                 * what O_PATH gives us here.
++                 */
++                if (options & FILE_DELETE_ON_CLOSE)
++                    ; /* no error, go to regular deletion code path */
++                else if (!(options & FILE_OPEN_REPARSE_POINT))
++                {
++                    set_error( STATUS_IO_REPARSE_TAG_NOT_HANDLED );
++                    goto error;
++                }
++                else
++                {
++#ifdef O_PATH
++                    fd->unix_fd = open( name, O_PATH );
++                    if (fd->unix_fd == -1)
++#endif
++                    {
++                        file_set_error();
++                        goto error;
++                    }
++                }
++            }
+             else
++            {
+                 file_set_error();
+-            goto error;
++                goto error;
++            }
+         }
+     }
+ 
+     fd->nt_name = dup_nt_name( root, nt_name, &fd->nt_namelen );
+     fd->unix_name = NULL;
+-    fstat( fd->unix_fd, &st );
++    /* st was set from the file name if the file could not be opened */
++    if (fd->unix_fd != -1)
++        fstat( fd->unix_fd, &st );
+     *mode = st.st_mode;
+ 
+-    /* only bother with an inode for normal files and directories */
+-    if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))
++    /* only bother with an inode for normal files, directories, and socket files */
++    if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) || S_ISSOCK(st.st_mode))
+     {
+         unsigned int err;
+         struct inode *inode = get_inode( st.st_dev, st.st_ino, fd->unix_fd );
+@@ -2096,7 +2152,8 @@
+                 set_error( STATUS_OBJECT_NAME_COLLISION );
+                 goto error;
+             }
+-            ftruncate( fd->unix_fd, 0 );
++            if (fd->unix_fd != -1)
++                ftruncate( fd->unix_fd, 0 );
+         }
+     }
+     else  /* special file */
+@@ -2561,6 +2618,7 @@
+     /* we can't just allocate get_reply_max_size() here;
+      * Linux won't return any data if the size is too small */
+     char buffer[MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
++    struct stat st;
+     int ret;
+ 
+     if (!fd->unix_name)
+@@ -2575,6 +2633,26 @@
+         return;
+     }
+ 
++    /* A bound AF_UNIX socket carries its reparse tag in the inode type, not in the
++     * name suffix and extended attribute the other reparse points use. Windows
++     * reports IO_REPARSE_TAG_AF_UNIX with no reparse data at all. */
++    if (fd->unix_fd != -1 && !fstat( fd->unix_fd, &st ) && S_ISSOCK( st.st_mode ))
++    {
++        REPARSE_DATA_BUFFER *data = (REPARSE_DATA_BUFFER *)buffer;
++        unsigned int size = sizeof(data->ReparseTag) + sizeof(data->ReparseDataLength)
++                            + sizeof(data->Reserved);
++
++        if (get_reply_max_size() < size)
++        {
++            set_error( STATUS_BUFFER_TOO_SMALL );
++            return;
++        }
++        memset( data, 0, size );
++        data->ReparseTag = IO_REPARSE_TAG_AF_UNIX;
++        set_reply_data( data, size );
++        return;
++    }
++
+     if (fd->unix_name[strlen( fd->unix_name ) - 1] != '?')
+     {
+         set_error( STATUS_NOT_A_REPARSE_POINT );
+--- a/server/sock.c
++++ b/server/sock.c
+@@ -49,6 +49,7 @@
+ #include <sys/time.h>
+ #include <sys/types.h>
+ #include <sys/socket.h>
++#include <sys/stat.h>
+ #include <sys/ioctl.h>
+ #ifdef HAVE_SYS_FILIO_H
+ # include <sys/filio.h>
+@@ -95,6 +96,8 @@
+ # endif
+ #endif
+ 
++#include <sys/un.h>
++
+ #include "ntstatus.h"
+ #define WIN32_NO_STATUS
+ #include "windef.h"
+@@ -106,6 +109,7 @@
+ #include "tcpmib.h"
+ #include "wsipx.h"
+ #include "af_irda.h"
++#include "afunix.h"
+ #include "bthsdpdef.h"
+ #include "bluetoothapis.h"
+ #include "bthdef.h"
+@@ -147,6 +151,7 @@
+     struct WS_sockaddr_in6 in6;
+     struct WS_sockaddr_ipx ipx;
+     SOCKADDR_IRDA irda;
++    struct WS_sockaddr_un un;
+ };
+ 
+ union unix_sockaddr
+@@ -163,6 +168,7 @@
+ #ifdef HAS_BLUETOOTH
+     struct sockaddr_rc rfcomm;
+ #endif
++    struct sockaddr_un un;
+ };
+ 
+ static struct list poll_list = LIST_INIT( poll_list );
+@@ -226,6 +232,14 @@
+     union unix_sockaddr addr;
+     int match_any_addr;
+     int reuse_count;
++};
++
++static struct list unix_bound_sockets = LIST_INIT( unix_bound_sockets );
++
++struct unix_pending_peer
++{
++    struct list  entry;
++    process_id_t win_pid;
+ };
+ 
+ #define MAX_ICMP_HISTORY_LENGTH 8
+@@ -299,6 +313,13 @@
+     unsigned int        reset : 1;   /* did we get a TCP reset? */
+     unsigned int        reuseaddr : 1; /* winsock SO_REUSEADDR option value */
+     unsigned int        exclusiveaddruse : 1; /* winsock SO_EXCLUSIVEADDRUSE option value */
++    process_id_t        win_pid;       /* PID of the process owning the socket */
++    process_id_t        peer_win_pid;  /* PID of the process at the other end */
++    char               *unix_full_path;
++    dev_t               unix_dev;
++    ino_t               unix_ino;
++    struct list         unix_bind_entry;
++    struct list         pending_peers;
+ };
+ 
+ static int is_tcp_socket( struct sock *sock )
+@@ -455,6 +476,105 @@
+     if (!ipv4addr_from_v6( &v4addr, &addr->in6, sock->exclusiveaddruse )) return;
+ 
+     sock->bound_addr[1] = register_bound_address( sock, &v4addr );
++}
++
++static void init_unix_peers( struct sock *sock )
++{
++    sock->win_pid = 0;
++    sock->peer_win_pid = 0;
++    sock->unix_full_path = NULL;
++    sock->unix_dev = 0;
++    sock->unix_ino = 0;
++    list_init( &sock->unix_bind_entry );
++    list_init( &sock->pending_peers );
++}
++
++static void destroy_unix_peers( struct sock *sock)
++{
++    struct unix_pending_peer *peer, *next;
++
++    if (sock->unix_full_path)
++    {
++        list_remove( &sock->unix_bind_entry );
++        free( sock->unix_full_path );
++    }
++
++    LIST_FOR_EACH_ENTRY_SAFE( peer, next, &sock->pending_peers, struct unix_pending_peer, entry )
++    {
++        list_remove( &peer->entry );
++        free( peer );
++    }
++}
++
++static struct sock *find_unix_listener( const char *unix_full_path )
++{
++    struct sock *sock;
++    struct stat st;
++
++    if (!unix_full_path || stat( unix_full_path, &st ))
++        return NULL;
++
++    LIST_FOR_EACH_ENTRY( sock, &unix_bound_sockets, struct sock, unix_bind_entry )
++    {
++        if (sock->state == SOCK_LISTENING &&
++            sock->unix_full_path &&
++            sock->unix_dev == st.st_dev &&
++            sock->unix_ino == st.st_ino)
++            return sock;
++    }
++
++    return NULL;
++}
++
++static void link_unix_connect_peer( struct sock *client_sock, const char *unix_full_path )
++{
++    struct sock *listener;
++    struct unix_pending_peer *peer;
++
++    listener = find_unix_listener( unix_full_path );
++    if (!listener) return;
++
++    /* Client immediately gets the listener's win_pid */
++    client_sock->peer_win_pid = listener->win_pid;
++
++    /* Queue the client's win_pid for the listener's next accept() */
++    if ((peer = mem_alloc( sizeof(*peer) )))
++    {
++        peer->win_pid = client_sock->win_pid;
++        list_add_tail( &listener->pending_peers, &peer->entry );
++    }
++}
++
++static void pop_unix_connect_peer( struct sock *acceptsock, struct sock *sock )
++{
++    struct list *head;
++    struct unix_pending_peer *peer;
++
++    acceptsock->peer_win_pid = 0;
++
++    if ((head = list_head( &sock->pending_peers )))
++    {
++        peer = LIST_ENTRY( head, struct unix_pending_peer, entry );
++        acceptsock->peer_win_pid = peer->win_pid;
++        list_remove( &peer->entry );
++        free( peer );
++    }
++}
++
++static void register_unix_bound_socket( struct sock *sock, char *unix_full_path )
++{
++    struct stat st;
++
++    if (stat( unix_full_path, &st ))
++    {
++        free( unix_full_path );
++        return;
++    }
++
++    sock->unix_full_path = unix_full_path;
++    sock->unix_dev = st.st_dev;
++    sock->unix_ino = st.st_ino;
++    list_add_tail( &unix_bound_sockets, &sock->unix_bind_entry );
+ }
+ 
+ static void sock_dump( struct object *obj, int verbose );
+@@ -744,6 +864,9 @@
+             uaddr->irda.sir_family = AF_IRDA;
+             return sizeof(uaddr->irda);
+ #endif
++        case WS_AF_UNIX:
++            uaddr->un.sun_family = AF_UNIX;
++            return sizeof(uaddr->un);
+         default:
+             return 0;
+     }
+@@ -1776,6 +1899,7 @@
+     free_async_queue( &sock->poll_q );
+     if (sock->event) release_object( sock->event );
+     if (sock->fd) release_object( sock->fd );
++    destroy_unix_peers ( sock );
+ }
+ 
+ static struct sock *create_socket(void)
+@@ -1829,6 +1953,7 @@
+     init_async_queue( &sock->poll_q );
+     memset( sock->errors, 0, sizeof(sock->errors) );
+     list_init( &sock->accept_list );
++    init_unix_peers( sock );
+     return sock;
+ }
+ 
+@@ -1847,6 +1972,7 @@
+ #ifdef AF_BLUETOOTH
+         case WS_AF_BTH: return AF_BLUETOOTH;
+ #endif
++        case WS_AF_UNIX: return AF_UNIX;
+         case WS_AF_UNSPEC: return AF_UNSPEC;
+         default: return -1;
+     }
+@@ -1947,6 +2073,12 @@
+         return -1;
+     }
+ 
++    if (unix_family == AF_UNIX && unix_type == SOCK_DGRAM)
++    {
++        set_win32_error(WSAEAFNOSUPPORT);
++        return -1;
++    }
++
+     sockfd = socket( unix_family, unix_type, unix_protocol );
+ #ifdef linux
+     if (sockfd == -1 && errno == EPERM && unix_type == SOCK_RAW
+@@ -2040,6 +2172,18 @@
+     sock->type   = type;
+     sock->family = family;
+ 
++    /* Windows reports AF_UNIX with an empty path for an unbound socket, so the
++     * family has to be present before bind() ever runs. */
++    if (family == WS_AF_UNIX)
++    {
++        memset( &sock->addr.un, 0, sizeof(sock->addr.un) );
++        sock->addr.un.sun_family = WS_AF_UNIX;
++        sock->addr_len = sizeof(sock->addr.un);
++        memset( &sock->peer_addr.un, 0, sizeof(sock->peer_addr.un) );
++        sock->peer_addr.un.sun_family = WS_AF_UNIX;
++        sock->peer_addr_len = sizeof(sock->peer_addr.un);
++    }
++
+     if (is_tcp_socket( sock ))
+     {
+         value = 1;
+@@ -2140,14 +2284,38 @@
+         unix_len = sizeof(unix_addr);
+         if (!getsockname( acceptfd, &unix_addr.addr, &unix_len ))
+         {
+-            acceptsock->addr_len = sockaddr_from_unix( &unix_addr, &acceptsock->addr.addr, sizeof(acceptsock->addr) );
++            if (sock->family == WS_AF_UNIX)
++            {
++                acceptsock->addr_len = sock->addr_len;
++                acceptsock->addr.un = sock->addr.un;
++            }
++            else
++            {
++                acceptsock->addr_len = sockaddr_from_unix( &unix_addr,
++                                                           &acceptsock->addr.addr,
++                                                           sizeof(acceptsock->addr) );
++            }
++
+             if (!getpeername( acceptfd, &unix_addr.addr, &unix_len ))
+-                acceptsock->peer_addr_len = sockaddr_from_unix( &unix_addr,
+-                                                                &acceptsock->peer_addr.addr,
+-                                                                sizeof(acceptsock->peer_addr) );
++            {
++                if (sock->family == WS_AF_UNIX)
++                {
++                    acceptsock->peer_addr_len = sizeof( sock->peer_addr.un );
++                    acceptsock->peer_addr.un = sock->peer_addr.un;
++                }
++                else
++                {
++                    acceptsock->peer_addr_len = sockaddr_from_unix( &unix_addr,
++                                                                    &acceptsock->peer_addr.addr,
++                                                                    sizeof(acceptsock->peer_addr) );
++                }
++            }
+         }
+     }
+ 
++    acceptsock->win_pid = sock->win_pid;
++    pop_unix_connect_peer( acceptsock, sock );
++
+     clear_error();
+     sock->pending_events &= ~AFD_POLL_ACCEPT;
+     sock->reported_events &= ~AFD_POLL_ACCEPT;
+@@ -2197,6 +2365,7 @@
+     acceptsock->wparam  = 0;
+     acceptsock->deferred = NULL;
+     acceptsock->connect_time = current_time;
++
+     fd_copy_completion( acceptsock->fd, newfd );
+     release_object( acceptsock->fd );
+     acceptsock->fd = newfd;
+@@ -2204,12 +2373,34 @@
+     unix_len = sizeof(unix_addr);
+     if (!getsockname( get_unix_fd( newfd ), &unix_addr.addr, &unix_len ))
+     {
+-        acceptsock->addr_len = sockaddr_from_unix( &unix_addr, &acceptsock->addr.addr, sizeof(acceptsock->addr) );
++        if (sock->family == WS_AF_UNIX)
++        {
++            acceptsock->addr_len = sock->addr_len;
++            acceptsock->addr.un = sock->addr.un;
++        }
++        else
++        {
++            acceptsock->addr_len = sockaddr_from_unix( &unix_addr,
++                                                       &acceptsock->addr.addr,
++                                                       sizeof(acceptsock->addr) );
++        }
+         if (!getpeername( get_unix_fd( newfd ), &unix_addr.addr, &unix_len ))
+-            acceptsock->peer_addr_len = sockaddr_from_unix( &unix_addr,
+-                                                            &acceptsock->peer_addr.addr,
+-                                                            sizeof(acceptsock->peer_addr) );
++        {
++            if (sock->family == WS_AF_UNIX)
++            {
++                acceptsock->peer_addr_len = sizeof( sock->peer_addr.un );
++                acceptsock->peer_addr.un = sock->peer_addr.un;
++            }
++            else
++            {
++                acceptsock->peer_addr_len = sockaddr_from_unix( &unix_addr,
++                                                                &acceptsock->peer_addr.addr,
++                                                                sizeof(acceptsock->peer_addr) );
++            }
++        }
+     }
++    acceptsock->win_pid = sock->win_pid;
++    pop_unix_connect_peer( acceptsock, sock );
+ 
+     clear_error();
+     sock->pending_events &= ~AFD_POLL_ACCEPT;
+@@ -2666,11 +2857,19 @@
+ 
+         if (listen( unix_fd, params->backlog ) < 0)
+         {
+-            set_error( sock_get_ntstatus( errno ) );
+-            return;
++            /* Due to the way we handle the Windows AF_UNIX bind edge case, we also need to
++             * ignore listen's error. */
++            if (!(errno == EINVAL && sock->family == WS_AF_UNIX && !*sock->addr.un.sun_path))
++            {
++                set_error( sock_get_ntstatus( errno ) );
++                return;
++            }
+         }
+ 
+         sock->state = SOCK_LISTENING;
++
++        sock->win_pid = current->process->id;
++        sock->peer_win_pid = 0;
+ 
+         /* a listening socket can no longer be accepted into */
+         allow_fd_caching( sock->fd );
+@@ -2688,6 +2887,7 @@
+         struct connect_req *req;
+         socklen_t unix_len;
+         int send_len, ret;
++        char *full_unix_path = NULL;
+ 
+         if (get_req_data_size() < sizeof(*params) ||
+             get_req_data_size() - sizeof(*params) < params->addr_len)
+@@ -2737,9 +2937,74 @@
+                 break;
+         }
+ 
+-        unix_len = sockaddr_to_unix( addr, params->addr_len, &unix_addr );
++        if (sock->family == WS_AF_UNIX)
++        {
++            if (*addr->sa_data)
++            {
++                int unix_path_len = get_req_data_size() - sizeof(*params) - params->addr_len;
++                char *unix_path;
++                char *base_name;
++
++                if (!(unix_path = mem_alloc( unix_path_len + 1 )))
++                    return;
++
++                memcpy( unix_path, (char *)(params + 1) + params->addr_len, unix_path_len );
++                unix_path[unix_path_len] = '\0';
++
++                if (!(full_unix_path = mem_alloc( unix_path_len + 1 )))
++                {
++                    free( unix_path );
++                    return;
++                }
++                memcpy( full_unix_path, unix_path, unix_path_len + 1 );
++
++                base_name = strrchr(unix_path, '/');
++                if (base_name)
++                {
++                    if (base_name != unix_path)
++                        (++base_name)[-1] = '\0';
++                }
++                else
++                    base_name = unix_path;
++
++                if (strlen( base_name ) >= sizeof(unix_addr.un.sun_path))
++                {
++                    free( unix_path );
++                    free( full_unix_path );
++                    set_win32_error( WSAEINVAL );
++                    return;
++                }
++
++                if (chdir( unix_path ) == -1)
++                {
++                    set_error( sock_get_ntstatus( errno ) );
++                    free( unix_path );
++                    free( full_unix_path );
++                    return;
++                }
++
++                send_len -= unix_path_len;
++                unix_len = sizeof(unix_addr.un);
++                memset( &unix_addr.un, 0, sizeof(unix_addr.un) );
++                unix_addr.un.sun_family = AF_UNIX;
++                memcpy( unix_addr.un.sun_path, base_name, strlen( base_name ) );
++                free( unix_path );
++            }
++            else
++            {
++                /* Contrary to documentation, Windows does not currently support abstract Unix
++                 * sockets. connect() throws WSAEINVAL if sun_family is AF_UNIX and sun_path
++                 * begins with '\0', even though bind() will succeed. */
++                set_win32_error( WSAEINVAL );
++                return;
++            }
++        }
++        else
++            unix_len = sockaddr_to_unix( addr, params->addr_len, &unix_addr );
++
+         if (!unix_len)
+         {
++            free( full_unix_path );
+             set_error( STATUS_INVALID_ADDRESS );
+             return;
+         }
+@@ -2778,8 +3043,12 @@
+             }
+         }
+ 
++        if (sock->family == WS_AF_UNIX && *addr->sa_data)
++            fchdir(server_dir_fd);
++
+         if (ret < 0 && errno != EINPROGRESS)
+         {
++            free( full_unix_path );
+             set_error( sock_get_ntstatus( errno ) );
+             return;
+         }
+@@ -2788,12 +3057,27 @@
+         allow_fd_caching( sock->fd );
+ 
+         unix_len = sizeof(unix_addr);
+-        getsockname( unix_fd, &unix_addr.addr, &unix_len );
+-        sock->addr_len = sockaddr_from_unix( &unix_addr, &sock->addr.addr, sizeof(sock->addr) );
+-        sock->peer_addr_len = sockaddr_from_unix( &peer_addr, &sock->peer_addr.addr, sizeof(sock->peer_addr));
+-
++        if (sock->family == WS_AF_UNIX)
++        {
++            sock->peer_addr.un = *(struct WS_sockaddr_un *)addr;
++            sock->peer_addr_len = sizeof(struct WS_sockaddr_un);
++        }
++        else
++        {
++            getsockname( unix_fd, &unix_addr.addr, &unix_len );
++            sock->addr_len = sockaddr_from_unix( &unix_addr, &sock->addr.addr, sizeof(sock->addr) );
++            sock->peer_addr_len = sockaddr_from_unix( &peer_addr, &sock->peer_addr.addr, sizeof(sock->peer_addr));
++        }
+         sock->bound = 1;
+ 
++        sock->win_pid = current->process->id;
++        if (sock->family == WS_AF_UNIX)
++        {
++            if (!ret || errno == EINPROGRESS)
++                link_unix_connect_peer( sock, full_unix_path );
++            free( full_unix_path );
++        }
++
+         if (!ret)
+         {
+             if (sock->type != WS_SOCK_DGRAM)
+@@ -3033,6 +3317,8 @@
+         data_size_t in_size;
+         socklen_t unix_len;
+         int v6only = 1;
++        int unix_path_len = 0;
++        char *full_unix_path = NULL;
+ 
+         /* the ioctl is METHOD_NEITHER, so ntdll gives us the output buffer as
+          * input */
+@@ -3042,8 +3328,10 @@
+             return;
+         }
+         in_size = get_req_data_size() - get_reply_max_size();
++        if (params->addr.sa_family == WS_AF_UNIX)
++            unix_path_len = in_size - sizeof(params->unknown) - sizeof(struct WS_sockaddr_un);
+         if (in_size < offsetof(struct afd_bind_params, addr.sa_data)
+-                || get_reply_max_size() < in_size - sizeof(int))
++                || get_reply_max_size() < in_size - sizeof(int) - unix_path_len)
+         {
+             set_error( STATUS_INVALID_PARAMETER );
+             return;
+@@ -3055,9 +3343,66 @@
+             return;
+         }
+ 
+-        unix_len = sockaddr_to_unix( &params->addr, in_size - sizeof(int), &unix_addr );
++        if (sock->family == WS_AF_UNIX)
++        {
++            if (*params->addr.sa_data)
++            {
++                char *unix_path;
++                char *base_name;
++
++                if (!(unix_path = mem_alloc( unix_path_len + 1 )))
++                    return;
++
++                memcpy( unix_path, (char *)(&params->addr) + sizeof(struct WS_sockaddr_un), unix_path_len );
++                unix_path[unix_path_len] = '\0';
++
++                if (!(full_unix_path = mem_alloc( unix_path_len + 1 )))
++                {
++                    free( unix_path );
++                    return;
++                }
++                memcpy( full_unix_path, unix_path, unix_path_len + 1 );
++
++                base_name = strrchr(unix_path, '/');
++                if (base_name)
++                {
++                    if (base_name != unix_path)
++                        (++base_name)[-1] = '\0';
++                }
++                else
++                    base_name = unix_path;
++
++                if (strlen( base_name ) >= sizeof(unix_addr.un.sun_path))
++                {
++                    free( unix_path );
++                    free( full_unix_path );
++                    set_win32_error( WSAEINVAL );
++                    return;
++                }
++
++                if (chdir( unix_path ) == -1)
++                {
++                    free( unix_path );
++                    free( full_unix_path );
++                    set_error( sock_get_ntstatus( errno ) );
++                    return;
++                }
++
++                memset( &unix_addr.un, 0, sizeof(unix_addr.un) );
++                memcpy( unix_addr.un.sun_path, base_name, strlen( base_name ) );
++                free( unix_path );
++            }
++            else
++                memset(unix_addr.un.sun_path, 0, sizeof(unix_addr.un.sun_path));
++            unix_addr.un.sun_family = AF_UNIX;
++            unix_len = sizeof(unix_addr.un);
++        }
++        else
++            unix_len = sockaddr_to_unix( &params->addr, in_size - sizeof(int), &unix_addr );
++
+         if (!unix_len)
+         {
++            free( full_unix_path );
+             set_error( STATUS_INVALID_ADDRESS );
+             return;
+         }
+@@ -3104,7 +3449,10 @@
+ #endif
+ 
+         if (check_addr_usage( sock, &bind_addr, v6only ))
++        {
++            free( full_unix_path );
+             return;
++        }
+ 
+ #ifdef HAS_BLUETOOTH
+         if (unix_addr.rfcomm.rc_family == AF_BLUETOOTH
+@@ -3145,8 +3493,19 @@
+             if (errno == EADDRINUSE && sock->reuseaddr)
+                 errno = EACCES;
+ 
+-            set_error( sock_get_ntstatus( errno ) );
+-            return;
++            /* Windows' AF_UNIX implementation has an edge case allowing for a socket to bind to
++             * an empty path. Linux doesn't, so it throws EINVAL. We check for this situation
++             * here and avoid early-exiting if it's the case. */
++            if (!(errno == EINVAL && sock->family == WS_AF_UNIX && !*params->addr.sa_data))
++            {
++                set_error( sock_get_ntstatus( errno ) );
++                if (sock->family == WS_AF_UNIX && *params->addr.sa_data)
++                {
++                    fchdir(server_dir_fd);
++                    free( full_unix_path );
++                }
++                return;
++            }
+         }
+ 
+         sock->bound = 1;
+@@ -3158,13 +3517,31 @@
+              * actual unix address */
+             if (bind_addr.addr.sa_family == AF_INET)
+                 bind_addr.in.sin_addr = unix_addr.in.sin_addr;
+-            sock->addr_len = sockaddr_from_unix( &bind_addr, &sock->addr.addr, sizeof(sock->addr) );
++            if (bind_addr.addr.sa_family == AF_UNIX)
++            {
++                sock->addr.un.sun_family = WS_AF_UNIX;
++                memcpy(sock->addr.un.sun_path, params->addr.sa_data, sizeof(sock->addr.un.sun_path));
++                sock->addr_len = sizeof(sock->addr.un);
++            }
++            else
++                sock->addr_len = sockaddr_from_unix( &bind_addr, &sock->addr.addr, sizeof(sock->addr) );
+         }
+ 
+         update_addr_usage( sock, &bind_addr, v6only );
+ 
++        if (full_unix_path)
++        {
++            register_unix_bound_socket( sock, full_unix_path );
++            full_unix_path = NULL;
++        }
++
+         if (get_reply_max_size() >= sock->addr_len)
+             set_reply_data( &sock->addr, sock->addr_len );
++
++        if (sock->family == WS_AF_UNIX && *params->addr.sa_data)
++        {
++            fchdir(server_dir_fd);
++        }
+         return;
+     }
+ 
+@@ -3181,7 +3558,15 @@
+             return;
+         }
+ 
+-        set_reply_data( &sock->addr, sock->addr_len );
++        if (sock->family == WS_AF_UNIX)
++        {
++            if (*sock->addr.un.sun_path)
++                set_reply_data( &sock->addr, sizeof(sock->addr.un.sun_family) + strlen(sock->addr.un.sun_path) + 1 );
++            else
++                set_reply_data( &sock->addr, sizeof(sock->addr.un) );
++        }
++        else
++            set_reply_data( &sock->addr, sock->addr_len );
+         return;
+ 
+     case IOCTL_AFD_WINE_GETPEERNAME:
+@@ -3217,6 +3602,37 @@
+         }
+ 
+         set_reply_data( &sock->peer_addr, sock->peer_addr_len );
++        return;
++
++    case IOCTL_AFD_WINE_GETPEERPID:
++        if (sock->family != WS_AF_UNIX)
++        {
++            set_error( STATUS_INVALID_DEVICE_REQUEST );
++            return;
++        }
++
++        if (sock->state == SOCK_LISTENING)
++        {
++            /* Should be STATUS_NOT_SUPPORTED, but this is caught by server_ioctl_file() as generic failure */
++            set_error( STATUS_NOT_IMPLEMENTED );
++            return;
++        }
++
++        if (sock->state != SOCK_CONNECTED &&
++            sock->state != SOCK_CONNECTING &&
++            sock->state != SOCK_CONNECTIONLESS)
++        {
++            set_error( STATUS_INVALID_CONNECTION );
++            return;
++        }
++
++        if (!sock->peer_win_pid)
++        {
++            set_error( STATUS_INVALID_CONNECTION );
++            return;
++        }
++
++        set_reply_data( &sock->peer_win_pid, sizeof(sock->peer_win_pid) );
+         return;
+ 
+     case IOCTL_AFD_WINE_DEFER:
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -1686,6 +1686,12 @@
+     if (ret == -1) return ret;
+     *attr |= get_file_attributes( st );
+     if (reparse_tag) *reparse_tag = 0;
++    /* a bound AF_UNIX socket is a reparse point on Windows */
++    if (S_ISSOCK( st->st_mode ))
++    {
++        *attr |= FILE_ATTRIBUTE_REPARSE_POINT;
++        if (reparse_tag) *reparse_tag = IO_REPARSE_TAG_AF_UNIX;
++    }
+     /* consider mount points to be reparse points (IO_REPARSE_TAG_MOUNT_POINT) */
+     if (options & FILE_OPEN_REPARSE_POINT)
+     {
+@@ -1793,6 +1799,12 @@
+             *attr |= FILE_ATTRIBUTE_REPARSE_POINT;
+             if (reparse_tag) *reparse_tag = IO_REPARSE_TAG_LX_SYMLINK;
+         }
++    }
++    /* a bound AF_UNIX socket is a reparse point on Windows */
++    else if (S_ISSOCK( st->st_mode ))
++    {
++        *attr |= FILE_ATTRIBUTE_REPARSE_POINT;
++        if (reparse_tag) *reparse_tag = IO_REPARSE_TAG_AF_UNIX;
+     }
+     else if (S_ISDIR( st->st_mode ) && (parent_path = malloc( len + 4 )))
+     {
+@@ -4847,7 +4859,7 @@
+ 
+         if (get_file_info( unix_name, &st, &attributes, NULL ) == -1)
+             status = errno_to_status( errno );
+-        else if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))
++        else if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode) && !S_ISSOCK(st.st_mode))
+             status = STATUS_INVALID_INFO_CLASS;
+         else
+             fill_file_info( &st, attributes, info, FileNetworkOpenInformation );
+@@ -4876,7 +4888,7 @@
+ 
+         if (get_file_info( unix_name, &st, &attributes, NULL ) == -1)
+             status = errno_to_status( errno );
+-        else if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))
++        else if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode) && !S_ISSOCK(st.st_mode))
+             status = STATUS_INVALID_INFO_CLASS;
+         else
+             status = fill_file_info( &st, attributes, info, FileBasicInformation );
+@@ -5006,7 +5018,7 @@
+     case FileBasicInformation:
+         if (fd_get_file_info( handle, fd, options, &st, &attr, NULL ) == -1)
+             status = errno_to_status( errno );
+-        else if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))
++        else if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode) && !S_ISSOCK(st.st_mode))
+             status = STATUS_INVALID_INFO_CLASS;
+         else
+             fill_file_info( &st, attr, ptr, class );
+@@ -5113,7 +5125,7 @@
+     case FileStatInformation:
+         if (fd_get_file_info( handle, fd, options, &st, &attr, &reparse_tag ) == -1)
+             status = errno_to_status( errno );
+-        else if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))
++        else if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode) && !S_ISSOCK(st.st_mode))
+             status = STATUS_INVALID_INFO_CLASS;
+         else
+         {
+--- a/dlls/ntdll/unix/socket.c
++++ b/dlls/ntdll/unix/socket.c
+@@ -67,6 +67,8 @@
+ # define HAS_IRDA
+ #endif
+ 
++#include <sys/un.h>
++
+ #include "ntstatus.h"
+ #define WIN32_NO_STATUS
+ #include "windef.h"
+@@ -78,6 +80,7 @@
+ #include "ws2tcpip.h"
+ #include "wsipx.h"
+ #include "af_irda.h"
++#include "afunix.h"
+ #include "wine/afd.h"
+ 
+ #include "unix_private.h"
+@@ -106,6 +109,7 @@
+ #ifdef HAS_IRDA
+     struct sockaddr_irda irda;
+ #endif
++    struct sockaddr_un un;
+ };
+ 
+ struct async_recv_ioctl
+@@ -2074,6 +2078,12 @@
+         }
+ 
+         case IOCTL_AFD_WINE_GETPEERNAME:
++            if (in_size) FIXME( "unexpected input size %u\n", in_size );
++
++            status = STATUS_BAD_DEVICE_TYPE;
++            break;
++
++        case IOCTL_AFD_WINE_GETPEERPID:
+             if (in_size) FIXME( "unexpected input size %u\n", in_size );
+ 
+             status = STATUS_BAD_DEVICE_TYPE;
+--- a/dlls/ws2_32/socket.c
++++ b/dlls/ws2_32/socket.c
+@@ -182,6 +182,19 @@
+         .iProtocol = BTHPROTO_RFCOMM,
+         .szProtocol = L"MSAFD RfComm [Bluetooth]",
+     },
++    {
++        .dwServiceFlags1 = XP1_GUARANTEED_DELIVERY | XP1_GUARANTEED_ORDER | XP1_IFS_HANDLES,
++        .dwProviderFlags = PFL_MATCHES_PROTOCOL_ZERO,
++        .ProviderId = {0xa00943d9, 0x9c2e, 0x4633, {0x9b, 0x59, 0x00, 0x57, 0xa3, 0x16, 0x09, 0x94}},
++        .dwCatalogEntryId = 1007,
++        .ProtocolChain.ChainLen = 1,
++        .iVersion = 2,
++        .iAddressFamily = AF_UNIX,
++        .iMaxSockAddr = sizeof(struct sockaddr_un),
++        .iMinSockAddr = offsetof(struct sockaddr_un, sun_path),
++        .iSocketType = SOCK_STREAM,
++        .szProtocol = L"AF_UNIX",
++    },
+ };
+ 
+ DECLARE_CRITICAL_SECTION(cs_socket_list);
+@@ -251,6 +264,11 @@
+                                  bth_addr.rgBytes[5], bth_addr.rgBytes[4], bth_addr.rgBytes[3], bth_addr.rgBytes[2],
+                                  bth_addr.rgBytes[1], bth_addr.rgBytes[0], wine_dbgstr_guid( &addr->serviceClassId ),
+                                  addr->port );
++    }
++    case AF_UNIX:
++    {
++        return wine_dbg_sprintf("{ family AF_UNIX, path %s }",
++                                ((const SOCKADDR_UN *)a)->sun_path);
+     }
+     default:
+         return wine_dbg_sprintf("{ family %d }", a->sa_family);
+@@ -1150,6 +1168,13 @@
+     IO_STATUS_BLOCK io;
+     HANDLE sync_event;
+     NTSTATUS status;
++    const struct sockaddr *req_addr = addr;
++    /* The corresponding unix path is appended to a buffer with
++     * the structure sockaddr_un and can have a length of <= PATH_MAX */
++    struct sockaddr_un sun = { 0 };
++    int req_len = len;
++    char *unix_path = NULL;
++    int unix_varargs_size = 0;
+ 
+     TRACE( "socket %#Ix, addr %s, len %d\n", s, debugstr_sockaddr(addr), len );
+ 
+@@ -1199,6 +1224,15 @@
+                 return -1;
+             }
+             break;
++
++        case AF_UNIX:
++            if (len < offsetof(struct sockaddr_un, sun_path))
++            {
++                SetLastError( WSAEFAULT );
++                return -1;
++            }
++            break;
++
+         default:
+             FIXME( "unknown protocol %u\n", addr->sa_family );
+             SetLastError( WSAEAFNOSUPPORT );
+@@ -1207,7 +1241,62 @@
+ 
+     if (!(sync_event = get_sync_event())) return -1;
+ 
+-    params = malloc( sizeof(int) + len );
++    if (addr->sa_family == AF_UNIX)
++    {
++        WCHAR *sun_pathW;
++
++        memcpy( &sun, addr, min( len, (int)sizeof(sun) ));
++
++        if (len <= offsetof(struct sockaddr_un, sun_path))
++        {
++            /* An address carrying only sun_family requests an autobind. Windows
++             * has no abstract sockets, so it assigns a path; do the same, or
++             * getsockname() would hand the caller an address it cannot connect to. */
++            static LONG autobind_seq;
++            WCHAR pathW[MAX_PATH];
++            DWORD dir_len = GetTempPathW( ARRAY_SIZE(pathW), pathW );
++
++            if (!dir_len || dir_len + 40 >= ARRAY_SIZE(pathW))
++            {
++                SetLastError( WSAEFAULT );
++                return -1;
++            }
++            swprintf( pathW + dir_len, ARRAY_SIZE(pathW) - dir_len, L"wine-autobind-%08x-%08x.sock",
++                      (unsigned int)GetCurrentProcessId(),
++                      (unsigned int)InterlockedIncrement( &autobind_seq ) );
++            /* Nothing removes the socket file when the socket goes away, and process
++             * ids are reused, so a previous run may have left this name behind. Since
++             * that run cannot still hold it - its id is ours now - drop the stale file
++             * instead of failing with WSAEADDRINUSE. This also bounds how many of them
++             * can accumulate. */
++            DeleteFileW( pathW );
++            if (!WideCharToMultiByte( CP_ACP, 0, pathW, -1, sun.sun_path, sizeof(sun.sun_path), NULL, NULL ))
++            {
++                SetLastError( WSAEFAULT );
++                return -1;
++            }
++            req_addr = (const struct sockaddr *)&sun;
++            req_len = offsetof(struct sockaddr_un, sun_path) + strlen( sun.sun_path ) + 1;
++        }
++
++        if (strlen( sun.sun_path ))
++        {
++            sun_pathW = strdupAtoW( sun.sun_path );
++            unix_path = wine_get_unix_file_name( sun_pathW );
++            free( sun_pathW );
++            if (!unix_path)
++                return SOCKET_ERROR;
++        }
++        else
++        {
++            unix_path = malloc(1);
++            *unix_path = '\0';
++        }
++        len = sizeof(sun);
++        unix_varargs_size = strlen( unix_path );
++    }
++
++    params = malloc( sizeof(int) + len + unix_varargs_size );
+     ret_addr = malloc( len );
+     if (!params || !ret_addr)
+     {
+@@ -1217,10 +1306,14 @@
+         return -1;
+     }
+     params->unknown = 0;
+-    memcpy( &params->addr, addr, len );
++    if (addr->sa_family == AF_UNIX)
++        memset( &params->addr, 0, len );
++    memcpy( &params->addr, req_addr, req_len );
++    if (unix_path)
++        memcpy( (char *)&params->addr + len, unix_path, unix_varargs_size );
+ 
+     status = NtDeviceIoControlFile( (HANDLE)s, sync_event, NULL, NULL, &io, IOCTL_AFD_BIND,
+-                                    params, sizeof(int) + len, ret_addr, len );
++                                    params, sizeof(int) + len + unix_varargs_size, ret_addr, len );
+     if (status == STATUS_PENDING)
+     {
+         if (WaitForSingleObject( sync_event, INFINITE ) == WAIT_FAILED)
+@@ -1233,6 +1326,7 @@
+ 
+     free( params );
+     free( ret_addr );
++    free( unix_path );
+ 
+     SetLastError( NtStatusToWSAError( status ) );
+     return status ? -1 : 0;
+@@ -1273,22 +1367,38 @@
+     HANDLE sync_event;
+     NTSTATUS status;
+ 
++    char *unix_path = NULL;
++    int unix_varargs_size = 0;
++
+     TRACE( "socket %#Ix, addr %s, len %d\n", s, debugstr_sockaddr(addr), len );
+ 
+     if (!(sync_event = get_sync_event())) return -1;
+ 
+-    if (!(params = malloc( sizeof(*params) + len )))
++    if (addr->sa_family == AF_UNIX && *addr->sa_data)
+     {
++        WCHAR *sun_pathW = strdupAtoW(addr->sa_data);
++        unix_path = wine_get_unix_file_name(sun_pathW);
++        free(sun_pathW);
++        if (!unix_path)
++            return SOCKET_ERROR;
++        unix_varargs_size = strlen(unix_path);
++    }
++
++    if (!(params = malloc( sizeof(*params) + len + unix_varargs_size )))
++    {
+         SetLastError( ERROR_NOT_ENOUGH_MEMORY );
+         return -1;
+     }
+     params->addr_len = len;
+     params->synchronous = TRUE;
+     memcpy( params + 1, addr, len );
++    if (unix_path)
++        memcpy( (char *)(params + 1) + len, unix_path, unix_varargs_size );
+ 
+     status = NtDeviceIoControlFile( (HANDLE)s, sync_event, NULL, NULL, &io, IOCTL_AFD_WINE_CONNECT,
+-                                    params, sizeof(*params) + len, NULL, 0 );
++                                    params, sizeof(*params) + len + unix_varargs_size, NULL, 0 );
+     free( params );
++    free( unix_path );
+     if (status == STATUS_PENDING)
+     {
+         if (wait_event_alertable( sync_event ) == WAIT_FAILED) return -1;
+@@ -1323,6 +1433,8 @@
+ {
+     struct afd_connect_params *params;
+     void *cvalue = NULL;
++    char *unix_path = NULL;
++    int unix_varargs_size = 0;
+     NTSTATUS status;
+ 
+     TRACE( "socket %#Ix, ptr %p %s, length %d, send_buffer %p, send_len %lu, overlapped %p\n",
+@@ -1334,24 +1446,50 @@
+         return FALSE;
+     }
+ 
++    if (name->sa_family == AF_UNIX && *name->sa_data)
++    {
++        WCHAR *sun_pathW;
++
++        /* The server expects the translated Unix path appended to the address,
++         * which leaves no room for connect data on AF_UNIX sockets. */
++        if (send_len)
++        {
++            SetLastError( WSAEOPNOTSUPP );
++            return FALSE;
++        }
++
++        sun_pathW = strdupAtoW( name->sa_data );
++        unix_path = wine_get_unix_file_name( sun_pathW );
++        free( sun_pathW );
++        if (!unix_path)
++            return FALSE;
++        unix_varargs_size = strlen( unix_path );
++    }
++
+     if (!((ULONG_PTR)overlapped->hEvent & 1)) cvalue = overlapped;
+     overlapped->Internal = STATUS_PENDING;
+     overlapped->InternalHigh = 0;
+ 
+-    if (!(params = malloc( sizeof(*params) + namelen + send_len )))
++    if (!(params = malloc( sizeof(*params) + namelen + send_len + unix_varargs_size )))
+     {
++        free( unix_path );
+         SetLastError( ERROR_NOT_ENOUGH_MEMORY );
+         return SOCKET_ERROR;
+     }
+     params->addr_len = namelen;
+     params->synchronous = FALSE;
+     memcpy( params + 1, name, namelen );
+-    memcpy( (char *)(params + 1) + namelen, send_buffer, send_len );
++    if (unix_path)
++        memcpy( (char *)(params + 1) + namelen, unix_path, unix_varargs_size );
++    else
++        memcpy( (char *)(params + 1) + namelen, send_buffer, send_len );
+ 
+     status = NtDeviceIoControlFile( SOCKET2HANDLE(s), overlapped->hEvent, NULL, cvalue,
+                                     (IO_STATUS_BLOCK *)overlapped, IOCTL_AFD_WINE_CONNECT,
+-                                    params, sizeof(*params) + namelen + send_len, NULL, 0 );
++                                    params, sizeof(*params) + namelen + send_len + unix_varargs_size,
++                                    NULL, 0 );
+     free( params );
++    free( unix_path );
+     if (ret_len) *ret_len = overlapped->InternalHigh;
+     SetLastError( NtStatusToWSAError( status ) );
+     TRACE( "status %#lx.\n", status );
+@@ -2243,6 +2381,7 @@
+         IOCTL_NAME(SIO_TRANSLATE_HANDLE);
+         IOCTL_NAME(SIO_UDP_CONNRESET);
+         IOCTL_NAME(SIO_UDP_NETRESET);
++        IOCTL_NAME(SIO_AF_UNIX_GETPEERPID);
+     }
+ #undef IOCTL_NAME
+ 
+@@ -2725,6 +2864,17 @@
+         return ret ? -1 : 0;
+     }
+ 
++    case SIO_AF_UNIX_GETPEERPID:
++    {
++        DWORD ret;
++
++        ret = server_ioctl_sock( s, IOCTL_AFD_WINE_GETPEERPID, NULL, 0,
++                                 out_buff, out_size, ret_size, overlapped, completion );
++        if (!ret) *ret_size = sizeof(DWORD);
++        SetLastError( ret );
++        return ret ? -1 : 0;
++    }
++
+     default:
+         FIXME( "unimplemented ioctl %s\n", debugstr_wsaioctl( code ) );
+         /* fall through */
+--- a/dlls/ws2_32/ws2_32_private.h
++++ b/dlls/ws2_32/ws2_32_private.h
+@@ -47,6 +47,7 @@
+ #include "mstcpip.h"
+ #include "af_irda.h"
+ #include "winnt.h"
++#include "afunix.h"
+ #define USE_WC_PREFIX   /* For CMSG_DATA */
+ #include "iphlpapi.h"
+ #include "ip2string.h"
+@@ -74,6 +75,18 @@
+     return ret;
+ }
+ 
++static inline WCHAR *strdupAtoW( const char *str )
++{
++    WCHAR *ret = NULL;
++    if (str)
++    {
++        DWORD len = MultiByteToWideChar(CP_ACP, 0, str, -1, NULL, 0);
++        if ((ret = malloc( len * sizeof(WCHAR) )))
++            MultiByteToWideChar(CP_ACP, 0, str, -1, ret, len);
++    }
++    return ret;
++}
++
+ static const char magic_loopback_addr[] = {127, 12, 34, 56};
+ 
+ const char *debugstr_sockaddr( const struct sockaddr *addr );
+--- a/dlls/ws2_32/tests/sock.c
++++ b/dlls/ws2_32/tests/sock.c
+@@ -14729,8 +14729,319 @@
+     ok( attr == INVALID_FILE_ATTRIBUTES, "wrong attr %lx\n", attr );
+ 
+     winetest_pop_context();
++}
++
++static void test_afunix_client( const char *path, const char *pipe_name )
++{
++    SOCKADDR_UN addr;
++    SOCKET client;
++    HANDLE pipe;
++    DWORD peer_pid, bytes;
++
++    client = socket( AF_UNIX, SOCK_STREAM, 0 );
++    ok( client != INVALID_SOCKET, "socket failed: %u\n", WSAGetLastError() );
++
++    memset( &addr, 0, sizeof(addr) );
++    addr.sun_family = AF_UNIX;
++    strcpy( addr.sun_path, path );
++
++    if (connect(client, (SOCKADDR *)&addr, sizeof(addr)))
++    {
++        /* https://bugs.winehq.org/show_bug.cgi?id=60887 */
++        todo_wine_if(!strncmp(path, "\\\\?\\Volume{", 11))
++        ok(0, "connect failed: %u\n", WSAGetLastError());
++        closesocket(client);
++        return;
++    }
++
++    peer_pid = 0;
++    bytes = 0;
++    ok( !WSAIoctl(client, SIO_AF_UNIX_GETPEERPID, NULL, 0,
++                  &peer_pid, sizeof(peer_pid), &bytes, NULL, NULL),
++        "WSAIoctl failed: %u\n", WSAGetLastError() );
++    ok( bytes == sizeof(peer_pid), "unexpected result size %lu\n", bytes );
++
++    pipe = CreateFileA(pipe_name, GENERIC_WRITE, 0, NULL,
++                       OPEN_EXISTING, 0, NULL);
++    ok(pipe != INVALID_HANDLE_VALUE, "CreateFile failed: %lu\n", GetLastError());
++    if (pipe != INVALID_HANDLE_VALUE)
++    {
++        ok(WriteFile(pipe, &peer_pid, sizeof(peer_pid), &bytes, NULL),
++           "WriteFile failed: %lu\n", GetLastError());
++        CloseHandle(pipe);
++    }
++    closesocket( client );
++}
++
++static SOCKET accept_with_timeout(SOCKET listener, int timeout_ms)
++{
++    fd_set readfds;
++    struct timeval timeout;
++    int ret;
++
++    FD_ZERO(&readfds);
++    FD_SET(listener, &readfds);
++
++    timeout.tv_sec = timeout_ms / 1000;
++    timeout.tv_usec = (timeout_ms % 1000) * 1000;
++
++    ret = select(0, &readfds, NULL, NULL, &timeout);
++
++    if (ret == SOCKET_ERROR)
++    {
++        printf("select() failed: %d\n", WSAGetLastError());
++        return INVALID_SOCKET;
++    }
++
++    if (ret == 0)
++    {
++        printf("Timed out waiting for client connection\n");
++        return INVALID_SOCKET;
++    }
++
++    return accept(listener, NULL, NULL);
++}
++
++static void test_afunix_peerpid( const char *path, const char* client_path )
++{
++    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
++    STARTUPINFOA si = { sizeof(si) };
++    PROCESS_INFORMATION pi;
++    SOCKADDR_UN addr;
++    SOCKET listener = INVALID_SOCKET, accepted = INVALID_SOCKET;
++    HANDLE pipe_read = NULL;
++    DWORD server_pid, client_pid = 0, reported_server_pid = 0;
++    DWORD bytes;
++    char pipe_name[128];
++    char **argv, command[MAX_PATH * 2];
++
++    server_pid = GetCurrentProcessId();
++
++    /* Create listening socket. */
++    listener = socket(AF_UNIX, SOCK_STREAM, 0);
++    ok(listener != INVALID_SOCKET, "socket failed: %u\n", WSAGetLastError());
++    if (listener == INVALID_SOCKET) goto done;
++
++    /* TODO: initialize path using the existing AF_UNIX test infrastructure. */
++    memset(&addr, 0, sizeof(addr));
++    addr.sun_family = AF_UNIX;
++    strcpy(addr.sun_path, path);
++
++    ok(!bind(listener, (SOCKADDR *)&addr, sizeof(addr)),
++       "bind failed: %u\n", WSAGetLastError());
++    if (listen(listener, 1))
++    {
++        ok(0, "listen failed: %u\n", WSAGetLastError());
++        goto done;
++    }
++
++    sprintf(pipe_name, "\\\\.\\pipe\\winetest-afunix-%lu", GetCurrentProcessId());
++
++    pipe_read = CreateNamedPipeA(pipe_name,
++        PIPE_ACCESS_INBOUND,
++        PIPE_TYPE_BYTE | PIPE_WAIT,
++        1, sizeof(DWORD), sizeof(DWORD), 5000, NULL);
++
++    ok(pipe_read != INVALID_HANDLE_VALUE,
++   "CreateNamedPipe failed: %lu\n", GetLastError());
++
++    if (pipe_read == INVALID_HANDLE_VALUE) goto done;
++
++    si.dwFlags = STARTF_USESTDHANDLES;
++    si.hStdOutput = GetStdHandle(STD_ERROR_HANDLE);
++    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
++    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
++
++    winetest_get_mainargs(&argv);
++    sprintf(command, "\"%s\" sock afunix client \"%s\" \"%s\"", argv[0], client_path, pipe_name);
++    trace("Calling '%s' as sub process\n", command);
++     if (!CreateProcessA(argv[0], command, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi))
++    {
++        ok(FALSE, "CreateProcess failed: %lu\n", GetLastError());
++        goto done;
++    }
++
++    if (!pi.hProcess) goto done;
++
++    switch (WaitForSingleObject(pi.hProcess, 5000))
++    {
++    case WAIT_OBJECT_0:
++        {
++            DWORD exit_code;
++            BOOL is_volume_guid = !strncmp(client_path, "\\\\?\\Volume{", 11);
++
++            ok(GetExitCodeProcess(pi.hProcess, &exit_code),
++               "GetExitCodeProcess failed: %lu\n", GetLastError());
++            todo_wine_if(is_volume_guid);
++            ok(!exit_code, "client process failed: %lu\n", exit_code);
++            if (exit_code)
++                goto wait_child;
++        }
++        break;
++
++    case WAIT_TIMEOUT:
++        ok(0, "client process timed out\n");
++        TerminateProcess(pi.hProcess, 1);
++        goto wait_child;
++
++    default:
++        ok(0, "WaitForSingleObject failed: %lu\n", GetLastError());
++        goto wait_child;
++    }
++
++    /* Accept client connection. */
++    accepted = accept_with_timeout(listener, 5000);
++    ok(accepted != INVALID_SOCKET, "accept failed: %u\n", WSAGetLastError());
++    if (accepted == INVALID_SOCKET) goto wait_child;
++
++    if (!ConnectNamedPipe(pipe_read, NULL))
++    {
++        DWORD error = GetLastError();
++        ok(error == ERROR_PIPE_CONNECTED || error == ERROR_NO_DATA,
++           "ConnectNamedPipe failed: %lu\n", error);
++        if (error != ERROR_PIPE_CONNECTED && error != ERROR_NO_DATA)
++            goto wait_child;
++    }
++
++    /* Check PID of the client process. */
++    bytes = 0;
++    ok(!WSAIoctl(accepted, SIO_AF_UNIX_GETPEERPID, NULL, 0,
++                 &client_pid, sizeof(client_pid), &bytes, NULL, NULL),
++       "WSAIoctl failed: %u\n", WSAGetLastError());
++
++    ok(bytes == sizeof(client_pid), "unexpected result size %lu\n", bytes);
++    ok(client_pid == pi.dwProcessId,
++       "server returned peer PID %lu, expected client PID %lu\n",
++       client_pid, pi.dwProcessId);
++
++    /* Check PID reported by the client process. */
++    bytes = 0;
++    ok(ReadFile(pipe_read, &reported_server_pid,
++                sizeof(reported_server_pid), &bytes, NULL),
++       "ReadFile failed: %lu\n", GetLastError());
++
++    ok(bytes == sizeof(reported_server_pid),
++       "unexpected pipe result size %lu\n", bytes);
++
++    ok(reported_server_pid == server_pid,
++       "client returned peer PID %lu, expected server PID %lu\n",
++       reported_server_pid, server_pid);
++
++wait_child:
++    WaitForSingleObject(pi.hProcess, 5000);
++    CloseHandle(pi.hThread);
++    CloseHandle(pi.hProcess);
++
++done:
++    if (pipe_read) CloseHandle(pipe_read);
++    if (accepted != INVALID_SOCKET) closesocket(accepted);
++    if (listener != INVALID_SOCKET) closesocket(listener);
++
++    DeleteFileA(path);
+ }
+ 
++static BOOL ConvertToVolumeGuidPathW(const wchar_t *inputPath, wchar_t *outBuffer, size_t outBufferChars)
++{
++    wchar_t fullPath[MAX_PATH];
++    wchar_t volumeMountPoint[MAX_PATH];
++    wchar_t volumeGuidPath[MAX_PATH];
++    DWORD fullLen;
++    size_t mountLen;
++    const wchar_t *relativeRemainder;
++    int written;
++
++    if (!inputPath || !outBuffer || outBufferChars == 0)
++    {
++        SetLastError(ERROR_INVALID_PARAMETER);
++        return FALSE;
++    }
++
++    /* Normalizes forward slashes ('/') to backslashes ('\') and resolves '.' / '..' */
++    fullLen = GetFullPathNameW(inputPath, MAX_PATH, fullPath, NULL);
++    if (fullLen == 0 || fullLen >= MAX_PATH)
++    {
++        if (fullLen >= MAX_PATH)
++            SetLastError(ERROR_FILENAME_EXCED_RANGE);
++        return FALSE;
++    }
++
++    if (!GetVolumePathNameW(fullPath, volumeMountPoint, MAX_PATH))
++    {
++        return FALSE;
++    }
++
++    if (!GetVolumeNameForVolumeMountPointW(volumeMountPoint, volumeGuidPath, ARRAYSIZE(volumeGuidPath)))
++    {
++        return FALSE;
++    }
++
++    mountLen = wcslen(volumeMountPoint);
++    relativeRemainder = fullPath + mountLen;
++
++    written = _snwprintf(outBuffer, outBufferChars, L"%s%s", volumeGuidPath, relativeRemainder);
++    if (written < 0 || (size_t)written >= outBufferChars)
++    {
++        SetLastError(ERROR_INSUFFICIENT_BUFFER);
++        return FALSE;
++    }
++
++    return TRUE;
++}
++
++/*
++ * Maps an unused drive letter (from 'Z' down to 'D') to targetDirW,
++ * and writes "<Drive>:\<fileNameW>" into outPathW.
++ * Returns the assigned drive letter (e.g., L'Y') on success, or 0 on failure.
++ */
++static WCHAR CreateDosDeviceAliasW(const WCHAR *targetDirW, const WCHAR *fileNameW, WCHAR *outPathW, size_t outChars)
++{
++    DWORD drives = GetLogicalDrives();
++    WCHAR driveName[3] = { L'Z', L':', 0 };
++
++    for (; driveName[0] >= L'D'; driveName[0]--)
++    {
++        if (!(drives & (1 << (driveName[0] - L'A'))))
++        {
++            if (DefineDosDeviceW(0, driveName, targetDirW))
++            {
++                _snwprintf(outPathW, outChars, L"%s\\%s", driveName, fileNameW);
++                return driveName[0];
++            }
++        }
++    }
++    return 0;
++}
++
++static void RemoveDosDeviceAliasW(WCHAR driveLetter)
++{
++    WCHAR driveName[3] = { driveLetter, L':', 0 };
++    if (driveLetter)
++        DefineDosDeviceW(DDD_REMOVE_DEFINITION, driveName, NULL);
++}
++
++/*
++ * Converts "C:\users\ralf\AppData\Local\Temp\tmp.sock"
++ * into     "c:/users/ralf/aPPdATA/lOCAL/tEMP/TMP.SOCK"
++ * (swaps ASCII case and replaces '\' with '/').
++ */
++static void MakeAlternateWin32PathA(const char *src, char *dst, size_t dstSize)
++{
++    size_t i;
++    for (i = 0; i + 1 < dstSize && src[i]; i++)
++    {
++        char c = src[i];
++        if (c == '\\')
++            dst[i] = '/';
++        else if (c >= 'a' && c <= 'z')
++            dst[i] = c - ('a' - 'A');
++        else if (c >= 'A' && c <= 'Z')
++            dst[i] = c + ('a' - 'A');
++        else
++            dst[i] = c;
++    }
++    dst[i] = '\0';
++}
++
+ static void test_afunix(void)
+ {
+     SOCKET listener, client, server = 0;
+@@ -14738,6 +15049,7 @@
+     char serverBuf[] = "ws2_32/AF_UNIX socket test";
+     char clientBuf[sizeof(serverBuf)] = { 0 };
+     char path[MAX_PATH];
++    char long_path[MAX_PATH];
+     WCHAR pathW[MAX_PATH];
+     UNICODE_STRING ntPath;
+     SOCKADDR_UN outAddr = { 0 };
+@@ -14746,6 +15058,9 @@
+     ULONG zero = 0;
+     ULONG one = 1;
+     int ret;
++    DWORD pid;
++    DWORD bytesReturned;
++    BOOL enableGetPeerPidTests = TRUE;
+ 
+     /* Test connection and send/recv */
+     listener = socket(AF_UNIX, SOCK_STREAM, 0);
+@@ -14839,6 +15154,27 @@
+     ok(ret == sizeof(serverBuf), "Incorrect return value from recvfrom: %d\n", ret);
+     ok(!memcmp(serverBuf, clientBuf, sizeof(clientBuf)), "Data mismatch over Unix socket\n");
+ 
++    /* test WSAIoctl(SIO_AF_UNIX_GETPEERPID) with peer in same process */
++    ret = WSAIoctl(listener, SIO_AF_UNIX_GETPEERPID, NULL, 0, &pid, sizeof(pid), &bytesReturned, NULL, NULL);
++    ok (ret == SOCKET_ERROR && WSAGetLastError() == WSAEOPNOTSUPP, "Unexpected error returned %d\n", WSAGetLastError());
++
++    ret = WSAIoctl(server, SIO_AF_UNIX_GETPEERPID, NULL, 0, &pid, sizeof(pid), &bytesReturned, NULL, NULL);
++    if (ret == SOCKET_ERROR && WSAGetLastError() == WSAEOPNOTSUPP)
++    {
++        win_skip("WSAIoctl(SIO_AF_UNIX_GETPEERPID) not supported on this platform\n");
++        enableGetPeerPidTests = FALSE;
++    }
++    ok(!ret, "failed to get WSAioctl, error %u\n", WSAGetLastError());
++    ok(pid == GetCurrentProcessId(), "server returned peer PID %ld, expected client PID %ld\n", pid, GetCurrentProcessId());
++    ret = WSAIoctl(client, SIO_AF_UNIX_GETPEERPID, NULL, 0, &pid, sizeof(pid), &bytesReturned, NULL, NULL);
++    if (ret == SOCKET_ERROR && WSAGetLastError() == WSAEOPNOTSUPP)
++    {
++        win_skip("WSAIoctl(SIO_AF_UNIX_GETPEERPID) not supported on this platform\n");
++        enableGetPeerPidTests = FALSE;
++    }
++    ok(!ret, "failed to get WSAioctl, error %u\n", WSAGetLastError());
++    ok(pid == GetCurrentProcessId(), "client returned peer PID %ld, expected server PID %ld\n", pid, GetCurrentProcessId());
++
+     closesocket(listener);
+     closesocket(client);
+     closesocket(server);
+@@ -14877,13 +15213,65 @@
+     GetTempPathW(MAX_PATH, pathW);
+     wcscat(pathW, L"tmp.sock");
+     RtlDosPathNameToNtPathName_U(pathW, &ntPath, NULL, NULL);
+-    RtlUnicodeToMultiByteN(path, sizeof(addr.sun_path), NULL, ntPath.Buffer, ntPath.Length + sizeof(WCHAR));
+-    test_afunix_path( path );
++    RtlUnicodeToMultiByteN(long_path, sizeof(addr.sun_path), NULL, ntPath.Buffer, ntPath.Length + sizeof(WCHAR));
++    test_afunix_path( long_path );
++
++    if (enableGetPeerPidTests)
++    {
++        test_afunix_peerpid( path, path );
++    }
++
++    /* blocked by https://bugs.winehq.org/show_bug.cgi?id=60887 */
++    if (enableGetPeerPidTests)
++    {
++        WCHAR volumePathW[MAX_PATH];
++        char client_path[sizeof(addr.sun_path)];
++
++        trace( "check guid path\n");
++        ConvertToVolumeGuidPathW(pathW, volumePathW, ARRAYSIZE(volumePathW));
++        WideCharToMultiByte(CP_UTF8, 0, volumePathW, -1, client_path, sizeof(addr.sun_path), NULL, NULL);
++        test_afunix_peerpid(path, client_path);
++    }
++
++    /* blocked by https://bugs.winehq.org/show_bug.cgi?id=60888 */
++    if (enableGetPeerPidTests)
++    {
++        WCHAR tempDirW[MAX_PATH], altPathW[MAX_PATH];
++        char client_path[sizeof(addr.sun_path)];
++        WCHAR aliasDrive;
++        size_t len;
++
++        trace( "check dos device path\n");
++        GetTempPathW(MAX_PATH, tempDirW);
++        /* Strip trailing backslash if present, as DefineDosDeviceW expects "C:\...\Temp" */
++        len = wcslen(tempDirW);
++        if (len > 3 && tempDirW[len - 1] == L'\\')
++            tempDirW[len - 1] = 0;
++
++        aliasDrive = CreateDosDeviceAliasW(tempDirW, L"tmp.sock", altPathW, ARRAYSIZE(altPathW));
++        if (aliasDrive)
++        {
++            WideCharToMultiByte(CP_UTF8, 0, altPathW, -1, client_path, sizeof(client_path), NULL, NULL);
++            test_afunix_peerpid(path, client_path);
++            RemoveDosDeviceAliasW(aliasDrive);
++        }
++    }
++
++    /* blocked by ... */
++    if(enableGetPeerPidTests)
++    {
++        char client_path[sizeof(addr.sun_path)];
++        trace( "check alternative path\n");
++        MakeAlternateWin32PathA(path, client_path, sizeof(client_path));
++        test_afunix_peerpid(path, client_path);
++    }
+ }
+ 
+ START_TEST( sock )
+ {
+     int i;
++    char **argv;
++    int argc;
+ 
+ /* Leave these tests at the beginning. They depend on WSAStartup not having been
+  * called, which is done by Init() below. */
+@@ -14892,6 +15280,22 @@
+ 
+     Init();
+ 
++    argc = winetest_get_mainargs( &argv );
++    if (argc >= 3 && !strcmp( argv[2], "afunix" ))
++    {
++        if (argc >= 6 && !strcmp( argv[3], "client" ))
++        {
++            trace("before test_afunix_client\n");
++            test_afunix_client( argv[4], argv[5] );
++            trace("after test_afunix_client\n");
++        }
++        else
++            test_afunix();
++
++        Exit();
++        return;
++    }
++
+     test_set_getsockopt();
+     test_reuseaddr();
+     test_ip_pktinfo();
+--- a/include/afunix.h
++++ b/include/afunix.h
+@@ -33,4 +33,10 @@
+     char sun_path[UNIX_PATH_MAX];
+ } SOCKADDR_UN, *PSOCKADDR_UN;
+ 
++#ifdef USE_WS_PREFIX
++#define SIO_AF_UNIX_GETPEERPID _WSAIOR(WS_IOC_VENDOR, 256)
++#else
++#define SIO_AF_UNIX_GETPEERPID _WSAIOR(IOC_VENDOR, 256)
++#endif
++
+ #endif /* _WS2AFUNIX_ */
+--- a/include/wine/afd.h
++++ b/include/wine/afd.h
+@@ -291,6 +291,7 @@
+ #define IOCTL_AFD_WINE_SET_TCP_KEEPCNT                  WINE_AFD_IOC(302)
+ #define IOCTL_AFD_WINE_GET_TCP_KEEPINTVL                WINE_AFD_IOC(303)
+ #define IOCTL_AFD_WINE_SET_TCP_KEEPINTVL                WINE_AFD_IOC(304)
++#define IOCTL_AFD_WINE_GETPEERPID                       WINE_AFD_IOC(312)
+ 
+ struct afd_iovec
+ {

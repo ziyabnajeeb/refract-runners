@@ -5,7 +5,7 @@ Refract downloads these itself and checks each file against a SHA-256 checksum b
 
 | Runner | Archive SHA-256 |
 |---|---|
-| `cx-26.3.0-r11` | `5c3c3ab5d1d50e06e34f441e5a5647ab2b3391a7950bcc2fefd26cb3ad878a52` |
+| `cx-26.3.0-r12` | `874f97ebdaeb2b7eeca4ab3562e1d2e2547eb8fd4a52c9e44a697801e05061e1` |
 
 ## Sources (LGPL)
 
@@ -17,6 +17,8 @@ Wine is licensed under the GNU LGPL 2.1 or later. Each runner is built from:
 - The patches in [`patches/`](patches/), applied in order.
 - nettle 3.10 (GNU): https://ftp.gnu.org/gnu/nettle/nettle-3.10.tar.gz (SHA-256 `b4c518adb174e484cb4acea54118f02380c7133771e7e9beb98a0787194ee47c`);
   FreeType, gnutls and GMP from the CrossOver source archive.
+- libinotify-kqueue 20240724 (MIT):
+  https://github.com/libinotify-kqueue/libinotify-kqueue/releases/tag/20240724 (SHA-256 `5cc3fb7af407b17b7daa871cc98bb882716c4b5c296fadfb66bfe86c37cc599c`)
 - DXMT v0.80 (MIT), the author's release build:
   https://github.com/3Shain/dxmt/releases/tag/v0.80 (SHA-256 `8f260e36b5739e68f3bad613381441385c4dc7b85b78ba8de653d5a6a264529d`)
 - GStreamer 1.24.12 for video and audio (Media Foundation), all built from these release

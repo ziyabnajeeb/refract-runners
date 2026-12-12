@@ -50,6 +50,11 @@ run() { "$@"; }
 # built as shipped; the GNU release adds only those generated files.
 NETTLE=3.10
 NETTLE_SHA256=b4c518adb174e484cb4acea54118f02380c7133771e7e9beb98a0787194ee47c
+# libinotify-kqueue (MIT): the inotify API on kqueue, so wineserver's folder-change notifications
+# work on macOS (FindFirstChangeNotification, ReadDirectoryChangesW; Epic's install helper), as
+# CrossOver 26.3 links it. Single-folder watches; subfolders of a subtree watch aren't (r12).
+LIBINOTIFY=20240724
+LIBINOTIFY_SHA256=5cc3fb7af407b17b7daa871cc98bb882716c4b5c296fadfb66bfe86c37cc599c
 
 # FreeType is compiled from a fixed file list (freetype/docs/INSTALL.ANY), because
 # its configure wrapper writes into the source tree, which stays read-only.
@@ -79,6 +84,18 @@ deps_freetype() {
     -install_name "$DEPS/lib/libfreetype.6.dylib" "$obj"/*.o
   ln -sf libfreetype.6.dylib "$DEPS/lib/libfreetype.dylib" # for -lfreetype
   cp -R "$ft/include/ft2build.h" "$ft/include/freetype" "$DEPS/include/freetype2/"
+}
+
+# libinotify-kqueue into $DEPS, built in its own folder (libtool's symbol file isn't found out
+# of tree). The SDK declares fdclosedir, which macOS has only from 26.4: off, as pipe2 is.
+deps_inotify() {
+  echo "== libinotify"
+  src=$(fetch_source "https://github.com/libinotify-kqueue/libinotify-kqueue/releases/download/$LIBINOTIFY/libinotify-$LIBINOTIFY.tar.gz" "$LIBINOTIFY_SHA256")
+  (cd "$src" &&
+    run env ac_cv_func_fdclosedir=no ./configure --quiet --prefix="$DEPS" --host=x86_64-apple-darwin \
+      --enable-shared --disable-static &&
+    run make -s -j"$JOBS" &&
+    run make -s install)
 }
 
 # Out-of-tree autotools build into $DEPS. Usage: autotools_build <name> <srcdir> [configure args]
@@ -323,7 +340,7 @@ bundle_moltenvk() {
 DEPS_LINK=/runners/build/deps/lib/
 
 needed_libs() {
-  todo="$DEPS/lib/libfreetype.6.dylib $DEPS/lib/libgnutls.30.dylib"
+  todo="$DEPS/lib/libfreetype.6.dylib $DEPS/lib/libgnutls.30.dylib $DEPS/lib/libinotify.0.dylib"
   for lib in $(PKG_CONFIG_PATH=$DEPS/lib/pkgconfig pkg-config --libs-only-l $GST_WINE_PACKAGES); do
     todo="$todo $(ls "$DEPS"/lib/lib"${lib#-l}".*dylib | head -1)"
   done
@@ -340,7 +357,8 @@ needed_libs() {
     f=$1
     shift
     todo="$*"
-    for dep in $(otool -L "$f" | awk 'NR > 1 { print $1 }' | grep -F "$DEPS_LINK"); do
+    # A library's own install name (a plugin's, in lib/gstreamer-1.0/) isn't a dependency.
+    for dep in $(otool -L "$f" | awk 'NR > 1 { print $1 }' | grep -vxF "$(otool -D "$f" 2>/dev/null | tail -n +2)" | grep -F "$DEPS_LINK"); do
       case " $seen " in
         *" $(basename "$dep") "*) ;;
         *) seen="$seen $(basename "$dep")" todo="$todo $DEPS/lib/$(basename "$dep")" ;;
@@ -410,7 +428,7 @@ check_self_contained() {
 }
 
 deps() {
-  deps_freetype && deps_gnutls && deps_glib && deps_gstreamer && deps_ffmpeg &&
+  deps_freetype && deps_gnutls && deps_inotify && deps_glib && deps_gstreamer && deps_ffmpeg &&
     deps_moltenvk && bundle_libs && bundle_gstreamer && bundle_moltenvk
 }
 
@@ -508,6 +526,8 @@ configure() {
     FREETYPE_LIBS="-L$DEPS/lib -lfreetype" \
     GNUTLS_CFLAGS="-I$DEPS/include" \
     GNUTLS_LIBS="-L$DEPS/lib -lgnutls" \
+    INOTIFY_CFLAGS="-I$DEPS/include" \
+    INOTIFY_LIBS="-L$DEPS/lib -linotify" \
     GSTREAMER_CFLAGS="$(PKG_CONFIG_PATH=$DEPS/lib/pkgconfig pkg-config --cflags $GST_WINE_PACKAGES)" \
     GSTREAMER_LIBS="$(PKG_CONFIG_PATH=$DEPS/lib/pkgconfig pkg-config --libs $GST_WINE_PACKAGES)" \
     LDFLAGS="-L$MOLTENVK/lib" \
@@ -560,6 +580,8 @@ install() {
   for so in "$DIST"/lib/wine/x86_64-unix/*.so; do
     otool -L "$so" | grep -qF "$DEPS_LINK" && relink "$so" @loader_path/../..
   done
+  # wineserver links libinotify (bundle_libs puts it in lib/).
+  relink "$DIST/bin/wineserver" @loader_path/../lib
   return 0
 }
 
@@ -611,6 +633,7 @@ tools() {
 case $STEP in
   deps) deps ;;
   freetype) deps_freetype ;;
+  inotify) deps_inotify && bundle_libs ;;
   gstreamer) deps_glib && deps_gstreamer && deps_ffmpeg && bundle_libs && bundle_gstreamer ;;
   vulkan) deps_moltenvk && bundle_moltenvk ;;
   bundle) bundle_libs && bundle_gstreamer && bundle_moltenvk && check_self_contained ;;

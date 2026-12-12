@@ -9,8 +9,9 @@ source_url = "@SOURCE_URL@"
 addons = [@ADDONS@]
 # Graphics backend per program (patches/0044); open a program in full screen
 # when asked (patches/0048); powershell and schtasks honest, with a no-op list
-# (patches/0035, 0036).
-features = ["program-graphics", "open-fullscreen", "honest-stubs"]
+# (patches/0035, 0036); environment values per program (patches/0064); run as
+# administrator (patches/0033).
+features = ["program-graphics", "open-fullscreen", "honest-stubs", "program-env", "run-as-admin"]
 
 [env]
 # Wine loads FreeType and friends by bare name; find them in the runner itself.

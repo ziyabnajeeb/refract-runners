@@ -1,0 +1,194 @@
+ntdll: per-program environment (RefractEnv), allowlisted
+
+Refract names environment values per program in
+HKCU\Software\Wine\AppDefaults\<exe>\RefractEnv, one REG_SZ value per
+variable. When a process starts (in init_startup_info, for a program
+another Windows program started, and in build_initial_params, for the first
+one), the allowed values are set in its Windows environment and in its Unix
+one, before any DLL loads: so a game gets its own options however it was
+started, also by a launcher that was already running, and its children
+inherit them. The launcher gets nothing.
+
+Allowlist (names and values; a value outside it is ignored with a WARN,
+other names are never read): MTL_HUD_ENABLED and MTL_HUD_LOG_ENABLED (0, 1;
+Metal reads them in the Unix process), DOTNET_ROLL_FORWARD (.NET's values;
+hostfxr), __COMPAT_LAYER (RunAsAdmin, RunAsInvoker; patch 0033's elevation),
+REFRACT_GL30_CORE (0, 1; winemac's OpenGL 3.0/3.1 as 3.2, patch 0065).
+REFRACT_ENV_KEEP ("NAME;NAME") names what the launch set itself (Run with
+Options): those stay, and REFRACT_ENV_KEEP is removed so no later program
+sees it; Wine's own starters (start.exe, cmd.exe) pass it on, as they may
+start the program for the launch ("wine start" names the first one without
+its extension). Without the key nothing changes. design/launcher-game-options.md §4.
+--- a/dlls/ntdll/unix/env.c
++++ b/dlls/ntdll/unix/env.c
+@@ -980,6 +980,136 @@
+         free( valueW );
+     }
+     else append_envW( env, pos, size, name, NULL );
++}
++
++/* Refract: per-program environment (RefractEnv). Refract names values per
++ * program in HKCU\Software\Wine\AppDefaults\<exe>\RefractEnv, one value per
++ * variable. When a process starts, the allowed ones are set in its Windows
++ * environment and its Unix one, so a game gets them however it was started
++ * (by Refract, or by a launcher that is already running), and its children
++ * inherit them. Only the names and values in the table are taken; a value
++ * outside it is ignored with a warning, other names are never read.
++ * REFRACT_ENV_KEEP ("NAME;NAME") names variables the launch set itself (Run
++ * with Options): they stay as they are, and REFRACT_ENV_KEEP is removed so it
++ * reaches no later program; Wine's own starters (start.exe, cmd.exe), which
++ * may start the program for the launch, pass it on instead.
++ * design/launcher-game-options.md §4. */
++static const char * const refract_env_onoff[] = { "0", "1", NULL };
++static const char * const refract_env_rollforward[] = { "Minor", "Major", "LatestPatch", "LatestMinor", "LatestMajor", "Disable", NULL };
++static const char * const refract_env_compat[] = { "RunAsAdmin", "RunAsInvoker", NULL };
++static const struct { const char *name; const char * const *values; } refract_env_allowed[] =
++{
++    { "MTL_HUD_ENABLED", refract_env_onoff },
++    { "MTL_HUD_LOG_ENABLED", refract_env_onoff },
++    { "DOTNET_ROLL_FORWARD", refract_env_rollforward },
++    { "__COMPAT_LAYER", refract_env_compat },
++    { "REFRACT_GL30_CORE", refract_env_onoff },
++};
++
++static BOOL refract_env_kept( const char *keep, const char *name )
++{
++    size_t len = strlen( name );
++    const char *p = keep;
++
++    while (p && *p)
++    {
++        if (!strncasecmp( p, name, len ) && (!p[len] || p[len] == ';')) return TRUE;
++        if ((p = strchr( p, ';' ))) p++;
++    }
++    return FALSE;
++}
++
++static void refract_program_env( WCHAR **env, SIZE_T *pos, SIZE_T *size, const WCHAR *exe, SIZE_T exe_len )
++{
++    static const WCHAR keepW[] = {'R','E','F','R','A','C','T','_','E','N','V','_','K','E','E','P'};
++    static const WCHAR subkeyW[] = {'\\','R','e','f','r','a','c','t','E','n','v'};
++    char buffer[offsetof(KEY_VALUE_PARTIAL_INFORMATION, Data[64 * sizeof(WCHAR)])];
++    KEY_VALUE_PARTIAL_INFORMATION *info = (KEY_VALUE_PARTIAL_INFORMATION *)buffer;
++    WCHAR path[MAX_PATH], nameW[32], valueW[64], *keepvar;
++    char keep[256] = "", value[64];
++    OBJECT_ATTRIBUTES attr;
++    UNICODE_STRING str;
++    HANDLE root, key;
++    unsigned int i, j, k, len;
++    ULONG got;
++
++    /* the launch's own choices, once: Wine's starters pass them on */
++    if ((keepvar = get_env_var( *env, *pos, keepW, ARRAY_SIZE(keepW) )))
++    {
++        static const WCHAR startW[] = {'s','t','a','r','t'};
++        static const WCHAR cmdW[] = {'c','m','d'};
++        static const WCHAR exeW[] = {'.','e','x','e'};
++        SIZE_T base = exe_len;
++        BOOL starter;
++
++        /* "wine start" names the first one without its extension */
++        if (base > ARRAY_SIZE(exeW) && !wcsnicmp( exe + base - ARRAY_SIZE(exeW), exeW, ARRAY_SIZE(exeW) ))
++            base -= ARRAY_SIZE(exeW);
++        starter = (base == ARRAY_SIZE(startW) && !wcsnicmp( exe, startW, base )) ||
++                  (base == ARRAY_SIZE(cmdW) && !wcsnicmp( exe, cmdW, base ));
++
++        ntdll_wcstoumbs( keepvar, wcslen( keepvar ) + 1, keep, sizeof(keep) - 1, FALSE );
++        free( keepvar );
++        if (!starter)
++        {
++            set_env_var( env, pos, size, keepW, ARRAY_SIZE(keepW), NULL );
++            unsetenv( "REFRACT_ENV_KEEP" );
++        }
++    }
++
++    if (!exe_len || exe_len + ARRAY_SIZE(subkeyW) >= ARRAY_SIZE(path)) return;
++    memcpy( path, exe, exe_len * sizeof(WCHAR) );
++    memcpy( path + exe_len, subkeyW, sizeof(subkeyW) );
++    path[exe_len + ARRAY_SIZE(subkeyW)] = 0;
++    if (open_hkcu_key( "Software\\Wine\\AppDefaults", &root )) return;
++    init_unicode_string( &str, path );
++    InitializeObjectAttributes( &attr, &str, OBJ_CASE_INSENSITIVE, root, NULL );
++    i = NtOpenKey( &key, KEY_QUERY_VALUE, &attr );
++    NtClose( root );
++    if (i) return;
++
++    for (i = 0; i < ARRAY_SIZE(refract_env_allowed); i++)
++    {
++        const char *name = refract_env_allowed[i].name;
++
++        if (refract_env_kept( keep, name )) continue;
++        ascii_to_unicode( nameW, name, strlen( name ) + 1 );
++        init_unicode_string( &str, nameW );
++        if (NtQueryValueKey( key, &str, KeyValuePartialInformation, buffer, sizeof(buffer), &got ) ||
++            info->Type != REG_SZ)
++            continue;
++        len = min( info->DataLength / sizeof(WCHAR), sizeof(value) - 1 );
++        for (j = 0; j < len; j++)
++        {
++            WCHAR c = ((const WCHAR *)info->Data)[j];
++            if (!c) break;
++            value[j] = (c >= 32 && c < 127) ? c : '?';
++        }
++        value[j] = 0;
++        for (k = 0; refract_env_allowed[i].values[k]; k++)
++            if (!strcmp( value, refract_env_allowed[i].values[k] )) break;
++        if (!refract_env_allowed[i].values[k])
++        {
++            WARN( "%s: %s=%s isn't allowed, ignored\n", debugstr_wn(exe, exe_len), name, debugstr_a(value) );
++            continue;
++        }
++        /* over an inherited value: Windows reads the first entry */
++        ascii_to_unicode( valueW, value, strlen( value ) + 1 );
++        set_env_var( env, pos, size, nameW, wcslen( nameW ), valueW );
++        setenv( name, value, 1 );
++        TRACE( "%s: %s=%s\n", debugstr_wn(exe, exe_len), name, value );
++    }
++    NtClose( key );
++}
++
++/* the file name part of a path, either separator */
++static const WCHAR *refract_file_name( const WCHAR *path, SIZE_T len, SIZE_T *name_len )
++{
++    SIZE_T i = len;
++
++    while (i && path[i - 1] != '\\' && path[i - 1] != '/') i--;
++    *name_len = len - i;
++    return path + i;
+ }
+ 
+ /* set an environment variable for one of the wine path variables */
+@@ -1914,6 +2044,18 @@
+     is_prefix_bootstrap = !!bootstrap;
+     free( bootstrap );
+     add_registry_environment( &env, &env_pos, &env_size );
++    {
++        SIZE_T arg_len = strlen( main_argv[1] ) + 1, name_len;
++        WCHAR *argW = malloc( arg_len * sizeof(WCHAR) );
++        if (argW)
++        {
++            const WCHAR *name;
++            arg_len = ntdll_umbstowcs( main_argv[1], arg_len, argW, arg_len );
++            name = refract_file_name( argW, arg_len ? arg_len - 1 : 0, &name_len );
++            refract_program_env( &env, &env_pos, &env_size, name, name_len );
++            free( argW );
++        }
++    }
+     env[env_pos++] = 0;
+ 
+     get_full_path( main_argv[1], curdir, &nt_name );
+@@ -2038,6 +2180,14 @@
+     env_pos = env_size - 1;
+     add_dynamic_environment( &env, &env_pos, &env_size );
+     is_prefix_bootstrap = !!find_env_var( env, env_pos, bootstrapW, ARRAY_SIZE(bootstrapW) );
++    {
++        /* the image path follows the current and DLL directories */
++        const WCHAR *image = (const WCHAR *)(info + 1) + info->curdir_len / sizeof(WCHAR)
++                             + info->dllpath_len / sizeof(WCHAR);
++        SIZE_T name_len;
++        const WCHAR *name = refract_file_name( image, info->imagepath_len / sizeof(WCHAR), &name_len );
++        refract_program_env( &env, &env_pos, &env_size, name, name_len );
++    }
+     env[env_pos++] = 0;
+ 
+     size = (sizeof(*params)

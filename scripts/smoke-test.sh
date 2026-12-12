@@ -17,6 +17,7 @@ for arch in x86_64 i686; do
   "$arch-w64-mingw32-clang" -O2 -o "$WORK/d3d11-$arch.exe" tests/d3d11-info.c -ld3d11 -ldxgi -luuid
   "$arch-w64-mingw32-clang" -O2 -municode -o "$WORK/steam-cmdline-$arch.exe" tests/steam-cmdline.c
   "$arch-w64-mingw32-clang" -O1 -o "$WORK/ncrypt-keys-$arch.exe" tests/ncrypt-keys.c -lncrypt -lbcrypt
+  "$arch-w64-mingw32-clang" -O1 -o "$WORK/ncrypt-persist-$arch.exe" tests/ncrypt-persist.c -lncrypt -lbcrypt -ladvapi32
 done
 "x86_64-w64-mingw32-clang" -O0 -o "$WORK/nt-query-fields.exe" tests/nt-query-fields.c
 "x86_64-w64-mingw32-clang" -O0 -o "$WORK/nt-direct-syscalls.exe" tests/nt-direct-syscalls.c
@@ -66,6 +67,8 @@ for dir in windows/mono windows/system32/gecko; do
   [ -d "$WINEPREFIX/drive_c/$dir" ] || { echo "FAIL: C:/$dir missing (add-on not installed)" >&2; exit 1; }
 done
 echo "   wine-mono and wine-gecko installed"
+# A throwaway prefix: a crash shows in the output, never as a dialog on the Mac's screen.
+run "$RUNNER/bin/wine" reg add 'HKCU\Software\Wine\WineDbg' /v ShowCrashDialog /t REG_DWORD /d 0 /f >/dev/null 2>&1 || true
 
 fail=0
 
@@ -196,6 +199,22 @@ for arch in x86_64 i686; do
   set -e
   echo "$out" | grep -E "=0x" | sed 's/^/   /'
   [ $code -eq 0 ] || { echo "FAIL: ncrypt-keys-$arch.exe ($code failed step(s))" >&2; fail=1; }
+done
+
+# Saved sign-ins (patch 0058, secret-storage.md): a named key kept across processes and a server
+# restart, and an app's own sign-out: the key deleted leaves nothing in the registry, and a
+# Credential Manager entry written then deleted is gone too.
+for arch in x86_64 i686; do
+  echo "== ncrypt-persist-$arch.exe"
+  for step in create use exists restart use delete cred; do
+    if [ $step = restart ]; then "$RUNNER/bin/wineserver" -k 2>/dev/null || true; "$RUNNER/bin/wineserver" -w 2>/dev/null || true; continue; fi
+    set +e
+    out=$(run "$RUNNER/bin/wine" "$WORK/ncrypt-persist-$arch.exe" $step 'C:\windows\temp\probe-pub.bin' 2>&1)
+    code=$?
+    set -e
+    echo "$out" | grep -E "^(PASS|FAIL)" | sed 's/^/   /'
+    [ $code -eq 0 ] || { echo "FAIL: ncrypt-persist-$arch.exe $step" >&2; fail=1; }
+  done
 done
 
 # Every place a program reads the OS version (RtlGetVersion, PEB,

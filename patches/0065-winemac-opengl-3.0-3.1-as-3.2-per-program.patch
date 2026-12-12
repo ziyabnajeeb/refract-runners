@@ -1,0 +1,196 @@
+winemac: OpenGL 3.0/3.1 as a 3.2 core context, per program (REFRACT_GL30_CORE)
+
+macOS has no OpenGL 3.0 or 3.1 context, so Wine refuses a program that asks
+for one (ERROR_INVALID_VERSION_ARB). With REFRACT_GL30_CORE=1, a per-program
+option Refract sets through patch 0064's RefractEnv, a core 3.0/3.1 request
+gets a 3.2 core context instead (forward-compatible, as patch 0061 gives
+every 3.2+ one), and the program's GLSL 1.30 shaders ("#version 130", which
+macOS's core profile rejects) are compiled as 1.50 (the version line
+rewritten in a copy; GLSL 1.30 code that is valid core GLSL compiles
+unchanged). Without it nothing changes except that the refusal is reported
+on stderr ("refract-gl30:<tab>exe", patch 0046's refract_report, which now
+remembers three kinds), so Refract's diagnosis can offer the option.
+
+Costs: off by default, because a 3.2 core context lacks what 3.0 deprecated
+(a program drawing with the fixed pipeline or GL_QUADS draws wrongly or not
+at all), and the rewrite leaves #extension lines and what 1.50 dropped as
+they are. A request naming the compatibility profile still fails. Probe:
+runners/tests/gl-context.c (gl30 mode, with the option set).
+
+--- a/dlls/winemac.drv/macdrv_main.c
++++ b/dlls/winemac.drv/macdrv_main.c
+@@ -497,13 +497,13 @@
+  * per process; only when Refract started the program. */
+ void refract_report(const char *what)
+ {
+-    static char said[2][16];
++    static char said[3][16];
+     int i;
+ 
+     if (!refract_exe[0]) return;
+-    for (i = 0; i < 2 && said[i][0]; i++)
++    for (i = 0; i < ARRAY_SIZE(said) && said[i][0]; i++)
+         if (!strcmp(said[i], what)) return;
+-    if (i < 2) snprintf(said[i], sizeof(said[i]), "%s", what);
++    if (i < ARRAY_SIZE(said)) snprintf(said[i], sizeof(said[i]), "%s", what);
+     fprintf(stderr, "refract-%s:\t%s\n", what, refract_exe);
+ }
+ 
+--- a/dlls/winemac.drv/opengl.c
++++ b/dlls/winemac.drv/opengl.c
+@@ -71,6 +71,7 @@
+     macdrv_view             read_view;
+     CGLPBufferObj           read_pbuffer;
+     int                     swap_interval;
++    BOOL                    glsl_130_to_150;
+ };
+ 
+ struct gl_drawable
+@@ -97,6 +98,7 @@
+ static PFN_glGetIntegerv pglGetIntegerv;
+ static void (*pglReadPixels)(GLint x, GLint y, GLsizei width, GLsizei height,
+                              GLenum format, GLenum type, void *pixels);
++static void (*pglShaderSource)(GLuint shader, GLsizei count, const GLchar *const *string, const GLint *length);
+ static void (*pglTexImage3D)( GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLsizei depth, GLint border, GLenum format, GLenum type, const void *pixels );
+ static void (*pglTexSubImage3D)( GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLenum type, const void *pixels );
+ 
+@@ -2108,7 +2110,7 @@
+     struct macdrv_context *context;
+     const int *iptr;
+     int major = 1, minor = 0, profile = WGL_CONTEXT_CORE_PROFILE_BIT_ARB, flags = 0;
+-    BOOL core = FALSE;
++    BOOL core = FALSE, glsl_130_to_150 = FALSE;
+     GLint renderer_id = 0;
+ 
+     TRACE("format %d, share_context %p, attrib_list %p\n", format, share_context, attrib_list);
+@@ -2158,7 +2160,24 @@
+                 return FALSE;
+         }
+     }
++
++    /* Refract: macOS has no OpenGL 3.0 or 3.1 context. With REFRACT_GL30_CORE=1 (a per-program
++     * option Refract offers, set through patch 0064's RefractEnv) a core request gets a 3.2 core
++     * one, checked below as any 3.2 request, and its GLSL 1.30 shaders compile as 1.50. Without
++     * it the request fails as before, and Refract is told (refract-gl30:) so it can offer the
++     * option. A request naming the compatibility profile always fails. */
++    if (major == 3 && (minor == 0 || minor == 1) && profile == WGL_CONTEXT_CORE_PROFILE_BIT_ARB)
++    {
++        const char *upgrade = getenv("REFRACT_GL30_CORE");
+ 
++        if (upgrade && upgrade[0] == '1')
++        {
++            WARN("OpenGL %u.%u requested: giving a 3.2 core context\n", major, minor);
++            minor = 2;
++            glsl_130_to_150 = TRUE;
++        }
++        else refract_report("gl30");
++    }
+ 
+     if ((major == 3 && (minor == 2 || minor == 3)) ||
+         (major == 4 && (minor == 0 || minor == 1)))
+@@ -2222,6 +2241,7 @@
+ 
+     context->format = format;
+     context->renderer_id = renderer_id;
++    context->glsl_130_to_150 = glsl_130_to_150;
+     if (!create_context(context, share_context ? share_context->cglcontext : NULL, major))
+     {
+         free(context);
+@@ -2731,6 +2751,7 @@
+     LOAD_FUNCPTR(glGetIntegerv);
+     LOAD_FUNCPTR(glGetString);
+     LOAD_FUNCPTR(glReadPixels);
++    LOAD_FUNCPTR(glShaderSource);
+     LOAD_FUNCPTR(glCopyColorTable);
+     LOAD_FUNCPTR(glTexImage3D);
+     LOAD_FUNCPTR(glTexSubImage3D);
+@@ -2851,14 +2872,89 @@
+     macdrv_dispose_opengl_context(context->context);
+     free(context);
+     return TRUE;
++}
++
++/* The "130" of a "#version 130" directive (a line starting, after blanks, with '#', then
++ * "version" and the number, blanks allowed between), or NULL. */
++static const char *find_glsl_130(const char *src, size_t len)
++{
++    const char *p = src, *end = src + len;
++
++    while (p < end)
++    {
++        const char *line_end = memchr(p, '\n', end - p);
++        const char *q = p;
++
++        if (!line_end) line_end = end;
++        while (q < line_end && (*q == ' ' || *q == '\t' || *q == '\r')) q++;
++        if (q < line_end && *q == '#')
++        {
++            q++;
++            while (q < line_end && (*q == ' ' || *q == '\t')) q++;
++            if (line_end - q > 7 && !memcmp(q, "version", 7))
++            {
++                q += 7;
++                while (q < line_end && (*q == ' ' || *q == '\t')) q++;
++                if (line_end - q >= 3 && !memcmp(q, "130", 3) &&
++                    (line_end - q == 3 || q[3] < '0' || q[3] > '9'))
++                    return q;
++                return NULL; /* the directive, but another version */
++            }
++        }
++        p = line_end + 1;
++    }
++    return NULL;
+ }
+ 
++/***********************************************************************
++ *              macdrv_glShaderSource
++ *
++ * Refract: on a context upgraded from an OpenGL 3.0/3.1 request, macOS's core profile
++ * rejects GLSL 1.30 shaders ("#version 130"); it accepts 1.40 and later. Rewrite the
++ * version line to 150 in a copy (same length); GLSL 1.30 code that is valid core GLSL
++ * (in/out, texture()) compiles unchanged.
++ */
++static void macdrv_glShaderSource(GLuint shader, GLsizei count, const GLchar *const *string, const GLint *length)
++{
++    struct macdrv_context *context = NtCurrentTeb()->glReserved2;
++    const GLchar **copy = NULL;
++    GLchar *patched = NULL;
++    GLsizei i;
++
++    if (context && context->glsl_130_to_150 && count > 0 && string)
++    {
++        for (i = 0; i < count && !patched; i++)
++        {
++            size_t len = (length && length[i] >= 0) ? (size_t)length[i] : strlen(string[i]);
++            const char *v = find_glsl_130(string[i], len);
++
++            if (!v) continue;
++            if (!(patched = malloc(len + 1)) || !(copy = malloc(count * sizeof(*copy))))
++            {
++                free(patched);
++                patched = NULL;
++                break;
++            }
++            memcpy(patched, string[i], len);
++            patched[len] = 0;
++            patched[(v - string[i]) + 1] = '5';
++            memcpy(copy, string, count * sizeof(*copy));
++            copy[i] = patched;
++            TRACE("shader %u: #version 130 -> 150\n", shader);
++        }
++    }
++    pglShaderSource(shader, count, copy ? copy : string, length);
++    free(copy);
++    free(patched);
++}
++
+ static void *macdrv_get_proc_address(const char *name)
+ {
+     /* redirect some standard OpenGL functions */
+     if (!strcmp(name, "glCopyPixels")) return macdrv_glCopyPixels;
+     if (!strcmp(name, "glGetString")) return macdrv_glGetString;
+     if (!strcmp(name, "glReadPixels")) return macdrv_glReadPixels;
++    if (!strcmp(name, "glShaderSource")) return macdrv_glShaderSource;
+ 
+     /* redirect some OpenGL extension functions */
+     if (!strcmp(name, "glCopyColorTable")) return macdrv_glCopyColorTable;

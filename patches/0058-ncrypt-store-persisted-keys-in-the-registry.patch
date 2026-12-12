@@ -1,0 +1,376 @@
+Subject: ncrypt: Store persisted keys in the registry.
+
+A key created with a name by NCryptCreatePersistedKey was kept in memory only
+("Persistent keys are not supported") and NCryptOpenKey and NCryptDeleteKey were
+stubs, so a program that keeps a key across runs got a new key on every start.
+Epic Games Launcher, for example, binds its saved sign-in to such a key and then
+fails its refresh ("Signatures of refresh tokens do not match") after a restart.
+
+Persisted keys are now stored as Wine stores CryptoAPI's keys: in the registry,
+HKCU (HKLM for NCRYPT_MACHINE_KEY_FLAG)\Software\Wine\Crypto\NCrypt\<name>, with
+the algorithm and the private key blob encrypted with CryptProtectData (machine
+scope for machine keys). NCryptFinalizeKey writes it, NCryptOpenKey reads and
+imports it, NCryptDeleteKey removes it, and NCryptCreatePersistedKey returns
+NTE_EXISTS for an existing name unless NCRYPT_OVERWRITE_KEY_FLAG is given. This
+follows the direction suggested in the review of MR 10561 (April 2026).
+
+Protection level: Wine's CryptProtectData, the same as Wine's DPAPI and
+Credential Manager data.
+---
+--- a/dlls/ncrypt/Makefile.in
++++ b/dlls/ncrypt/Makefile.in
+@@ -1,6 +1,6 @@
+ IMPORTLIB = ncrypt
+ MODULE    = ncrypt.dll
+-IMPORTS   = bcrypt
++IMPORTS   = bcrypt crypt32 advapi32
+ 
+ EXTRADLLFLAGS = -Wb,--prefer-native
+ 
+--- a/dlls/ncrypt/main.c
++++ b/dlls/ncrypt/main.c
+@@ -25,6 +25,8 @@
+ #define WIN32_NO_STATUS
+ #include "windef.h"
+ #include "winbase.h"
++#include "winreg.h"
++#include "wincrypt.h"
+ #include "ncrypt.h"
+ #include "bcrypt.h"
+ #include "wine/debug.h"
+@@ -70,8 +72,18 @@
+     struct object     obj;
+     enum algid        algid;
+     BCRYPT_KEY_HANDLE handle;
++    WCHAR            *name;   /* a persisted key's name, NULL for an ephemeral one */
++    DWORD             flags;  /* NCRYPT_MACHINE_KEY_FLAG */
+ };
+ 
++#ifndef NCRYPT_OVERWRITE_KEY_FLAG
++#define NCRYPT_OVERWRITE_KEY_FLAG 0x00000080
++#endif
++
++/* Persisted keys live in the registry, their private part encrypted with DPAPI, as Wine keeps
++ * CryptoAPI's keys: HKCU (HKLM for machine keys)\Software\Wine\Crypto\NCrypt\<name>. */
++static const WCHAR key_store[] = L"Software\\Wine\\Crypto\\NCrypt";
++
+ struct provider
+ {
+     struct object obj;
+@@ -249,8 +261,110 @@
+     provider_addref(provider);
+     set_object_property(&key->obj, NCRYPT_PROVIDER_HANDLE_PROPERTY, (BYTE *)&provider, sizeof(provider));
+     return key;
++}
++
++static const WCHAR *algorithm_name(enum algid algid)
++{
++    switch (algid)
++    {
++    case RSA:        return BCRYPT_RSA_ALGORITHM;
++    case ECDSA_P256: return BCRYPT_ECDSA_P256_ALGORITHM;
++    case ECDSA_P384: return BCRYPT_ECDSA_P384_ALGORITHM;
++    case ECDSA_P521: return BCRYPT_ECDSA_P521_ALGORITHM;
++    default:         return NULL;
++    }
++}
++
++static BOOL algorithm_from_name(const WCHAR *name, enum algid *algid, BCRYPT_ALG_HANDLE *alg)
++{
++    if (!wcsicmp(name, BCRYPT_RSA_ALGORITHM)) { *algid = RSA; *alg = BCRYPT_RSA_ALG_HANDLE; }
++    else if (!wcsicmp(name, BCRYPT_ECDSA_P256_ALGORITHM)) { *algid = ECDSA_P256; *alg = BCRYPT_ECDSA_P256_ALG_HANDLE; }
++    else if (!wcsicmp(name, BCRYPT_ECDSA_P384_ALGORITHM)) { *algid = ECDSA_P384; *alg = BCRYPT_ECDSA_P384_ALG_HANDLE; }
++    else if (!wcsicmp(name, BCRYPT_ECDSA_P521_ALGORITHM)) { *algid = ECDSA_P521; *alg = BCRYPT_ECDSA_P521_ALG_HANDLE; }
++    else return FALSE;
++    return TRUE;
++}
++
++static const WCHAR *private_blob_type(enum algid algid)
++{
++    return algid == RSA ? BCRYPT_RSAFULLPRIVATE_BLOB : BCRYPT_ECCPRIVATE_BLOB;
++}
++
++static HKEY open_key_store(DWORD flags, BOOL create)
++{
++    HKEY root = (flags & NCRYPT_MACHINE_KEY_FLAG) ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER;
++    HKEY store;
++
++    if (create ? RegCreateKeyExW(root, key_store, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &store, NULL)
++               : RegOpenKeyExW(root, key_store, 0, KEY_ALL_ACCESS, &store))
++        return NULL;
++    return store;
++}
++
++static BOOL stored_key_exists(const WCHAR *name, DWORD flags)
++{
++    HKEY store, hkey;
++    BOOL ret = FALSE;
++
++    if (!(store = open_key_store(flags, FALSE))) return FALSE;
++    if (!RegOpenKeyExW(store, name, 0, KEY_READ, &hkey))
++    {
++        RegCloseKey(hkey);
++        ret = TRUE;
++    }
++    RegCloseKey(store);
++    return ret;
+ }
+ 
++/* Writes a persisted key: its algorithm, and its private blob encrypted with DPAPI. */
++static SECURITY_STATUS save_key(struct key *key)
++{
++    const WCHAR *type = private_blob_type(key->algid), *algorithm = algorithm_name(key->algid);
++    DATA_BLOB plain, sealed;
++    HKEY store, hkey;
++    NTSTATUS status;
++    DWORD size;
++    LONG ret;
++
++    if (!algorithm) return NTE_NOT_SUPPORTED;
++    if ((status = BCryptExportKey(key->handle, NULL, type, NULL, 0, &size, 0))) return map_ntstatus(status);
++    if (!(plain.pbData = malloc(size))) return NTE_NO_MEMORY;
++    if ((status = BCryptExportKey(key->handle, NULL, type, plain.pbData, size, &size, 0)))
++    {
++        free(plain.pbData);
++        return map_ntstatus(status);
++    }
++    plain.cbData = size;
++    if (!CryptProtectData(&plain, key->name, NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN |
++                          ((key->flags & NCRYPT_MACHINE_KEY_FLAG) ? CRYPTPROTECT_LOCAL_MACHINE : 0), &sealed))
++    {
++        ret = GetLastError();
++        SecureZeroMemory(plain.pbData, size);
++        free(plain.pbData);
++        WARN("could not encrypt key %s: %lu\n", wine_dbgstr_w(key->name), ret);
++        return HRESULT_FROM_WIN32(ret);
++    }
++    SecureZeroMemory(plain.pbData, size);
++    free(plain.pbData);
++
++    if (!(store = open_key_store(key->flags, TRUE)))
++    {
++        LocalFree(sealed.pbData);
++        return NTE_PERM;
++    }
++    if (!(ret = RegCreateKeyExW(store, key->name, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &hkey, NULL)))
++    {
++        if (!(ret = RegSetValueExW(hkey, L"Algorithm", 0, REG_SZ, (const BYTE *)algorithm,
++                                   (wcslen(algorithm) + 1) * sizeof(WCHAR))))
++            ret = RegSetValueExW(hkey, L"Key", 0, REG_BINARY, sealed.pbData, sealed.cbData);
++        RegCloseKey(hkey);
++    }
++    RegCloseKey(store);
++    LocalFree(sealed.pbData);
++    if (ret) WARN("could not store key %s: %ld\n", wine_dbgstr_w(key->name), ret);
++    return ret ? HRESULT_FROM_WIN32(ret) : ERROR_SUCCESS;
++}
++
+ SECURITY_STATUS WINAPI NCryptCreatePersistedKey(NCRYPT_PROV_HANDLE provider, NCRYPT_KEY_HANDLE *handle,
+                                                 const WCHAR *algid, const WCHAR *name, DWORD keyspec, DWORD flags)
+ {
+@@ -264,7 +378,7 @@
+ 
+     if (!provider) return NTE_INVALID_HANDLE;
+     if (!algid) return HRESULT_FROM_WIN32(RPC_X_NULL_REF_POINTER);
+-    if (name) FIXME("Persistent keys are not supported\n");
++    if (name && !(flags & NCRYPT_OVERWRITE_KEY_FLAG) && stored_key_exists(name, flags)) return NTE_EXISTS;
+ 
+     if (!wcsicmp(algid, BCRYPT_RSA_ALGORITHM))
+     {
+@@ -303,6 +417,17 @@
+     }
+     set_object_property(&key->obj, NCRYPT_LENGTH_PROPERTY, (BYTE *)&bitlen, sizeof(bitlen));
+     set_object_property(&key->obj, BCRYPT_PUBLIC_KEY_LENGTH, (BYTE *)&bitlen, sizeof(bitlen));
++    if (name)
++    {
++        /* written by NCryptFinalizeKey */
++        if (!(key->name = wcsdup(name)))
++        {
++            NCryptFreeObject((NCRYPT_HANDLE)key);
++            return NTE_NO_MEMORY;
++        }
++        key->flags = flags & NCRYPT_MACHINE_KEY_FLAG;
++        set_object_property(&key->obj, NCRYPT_NAME_PROPERTY, (BYTE *)name, (wcslen(name) + 1) * sizeof(WCHAR));
++    }
+ 
+     *handle = (NCRYPT_KEY_HANDLE)key;
+     return ERROR_SUCCESS;
+@@ -322,10 +447,20 @@
+     return map_ntstatus(status);
+ }
+ 
+-SECURITY_STATUS WINAPI NCryptDeleteKey(NCRYPT_KEY_HANDLE key, DWORD flags)
++SECURITY_STATUS WINAPI NCryptDeleteKey(NCRYPT_KEY_HANDLE handle, DWORD flags)
+ {
+-    FIXME("(%#Ix, %#lx): stub\n", key, flags);
+-    return NTE_NOT_SUPPORTED;
++    struct key *key = (struct key *)handle;
++    HKEY store;
++
++    TRACE("(%#Ix, %#lx)\n", handle, flags);
++
++    if (!key || key->obj.type != KEY) return NTE_INVALID_HANDLE;
++    if (key->name && (store = open_key_store(key->flags, FALSE)))
++    {
++        RegDeleteKeyW(store, key->name);
++        RegCloseKey(store);
++    }
++    return NCryptFreeObject(handle);
+ }
+ 
+ SECURITY_STATUS WINAPI NCryptEncrypt(NCRYPT_KEY_HANDLE handle, BYTE *input, DWORD insize, void *padding, BYTE *output,
+@@ -388,6 +523,7 @@
+         return map_ntstatus(status);
+     }
+ 
++    if (key->name) return save_key(key);
+     return ERROR_SUCCESS;
+ }
+ 
+@@ -417,6 +553,7 @@
+     {
+         struct key *key = (struct key *)object;
+         if ((ret = map_ntstatus( BCryptDestroyKey(key->handle) ))) return ret;
++        free(key->name);
+         break;
+     }
+     case PROVIDER:
+@@ -630,11 +767,75 @@
+     return FALSE;
+ }
+ 
+-SECURITY_STATUS WINAPI NCryptOpenKey(NCRYPT_PROV_HANDLE provider, NCRYPT_KEY_HANDLE *key,
++SECURITY_STATUS WINAPI NCryptOpenKey(NCRYPT_PROV_HANDLE provider, NCRYPT_KEY_HANDLE *handle,
+                                      const WCHAR *name, DWORD keyspec, DWORD flags)
+ {
+-    FIXME("(%#Ix, %p, %s, %#lx, %#lx): stub\n", provider, key, wine_dbgstr_w(name), keyspec, flags);
+-    return NTE_NOT_SUPPORTED;
++    WCHAR algorithm[64];
++    DATA_BLOB sealed = {0}, plain;
++    BCRYPT_ALG_HANDLE alg;
++    BCRYPT_KEY_HANDLE imported;
++    enum algid algid;
++    DWORD size, bitlen;
++    HKEY store, hkey;
++    struct key *key;
++    NTSTATUS status;
++    LONG ret;
++
++    TRACE("(%#Ix, %p, %s, %#lx, %#lx)\n", provider, handle, wine_dbgstr_w(name), keyspec, flags);
++
++    if (!provider) return NTE_INVALID_HANDLE;
++    if (!handle || !name) return NTE_INVALID_PARAMETER;
++
++    if (!(store = open_key_store(flags, FALSE))) return NTE_BAD_KEYSET;
++    ret = RegOpenKeyExW(store, name, 0, KEY_READ, &hkey);
++    RegCloseKey(store);
++    if (ret) return NTE_BAD_KEYSET;
++    size = sizeof(algorithm);
++    if (!(ret = RegQueryValueExW(hkey, L"Algorithm", NULL, NULL, (BYTE *)algorithm, &size)) &&
++        !(ret = RegQueryValueExW(hkey, L"Key", NULL, NULL, NULL, &sealed.cbData)))
++    {
++        if (!(sealed.pbData = malloc(sealed.cbData))) ret = ERROR_OUTOFMEMORY;
++        else ret = RegQueryValueExW(hkey, L"Key", NULL, NULL, sealed.pbData, &sealed.cbData);
++    }
++    RegCloseKey(hkey);
++    if (ret || !algorithm_from_name(algorithm, &algid, &alg))
++    {
++        free(sealed.pbData);
++        return NTE_BAD_KEYSET;
++    }
++    if (!CryptUnprotectData(&sealed, NULL, NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &plain))
++    {
++        WARN("could not decrypt key %s: %lu\n", wine_dbgstr_w(name), GetLastError());
++        free(sealed.pbData);
++        return NTE_BAD_KEYSET;
++    }
++    free(sealed.pbData);
++
++    status = BCryptImportKeyPair(alg, NULL, private_blob_type(algid), &imported, plain.pbData, plain.cbData, 0);
++    SecureZeroMemory(plain.pbData, plain.cbData);
++    LocalFree(plain.pbData);
++    if (status) return map_ntstatus(status);
++    if (!(key = create_key_object(algid, provider)))
++    {
++        BCryptDestroyKey(imported);
++        return NTE_NO_MEMORY;
++    }
++    key->handle = imported;
++    if (!BCryptGetProperty(key->handle, BCRYPT_KEY_LENGTH, (UCHAR *)&bitlen, sizeof(bitlen), &size, 0))
++    {
++        set_object_property(&key->obj, NCRYPT_LENGTH_PROPERTY, (BYTE *)&bitlen, sizeof(bitlen));
++        set_object_property(&key->obj, BCRYPT_PUBLIC_KEY_LENGTH, (BYTE *)&bitlen, sizeof(bitlen));
++    }
++    if (!(key->name = wcsdup(name)))
++    {
++        NCryptFreeObject((NCRYPT_HANDLE)key);
++        return NTE_NO_MEMORY;
++    }
++    key->flags = flags & NCRYPT_MACHINE_KEY_FLAG;
++    set_object_property(&key->obj, NCRYPT_NAME_PROPERTY, (BYTE *)name, (wcslen(name) + 1) * sizeof(WCHAR));
++
++    *handle = (NCRYPT_KEY_HANDLE)key;
++    return ERROR_SUCCESS;
+ }
+ 
+ SECURITY_STATUS WINAPI NCryptOpenStorageProvider(NCRYPT_PROV_HANDLE *handle, const WCHAR *name, DWORD flags)
+--- a/dlls/ncrypt/tests/ncrypt.c
++++ b/dlls/ncrypt/tests/ncrypt.c
+@@ -910,6 +910,51 @@
+ 
+     NCryptDeleteKey(key, 0);
+     NCryptDeleteKey(key2, 0);
++    NCryptFreeObject(prov);
++}
++
++static void test_persisted_named_key(void)
++{
++    static const WCHAR name[] = L"wine_ncrypt_test_named_key";
++    NCRYPT_PROV_HANDLE prov;
++    NCRYPT_KEY_HANDLE key, key2;
++    BYTE hash[32], sig[128];
++    SECURITY_STATUS ret;
++    DWORD size;
++
++    ret = NCryptOpenStorageProvider(&prov, NULL, 0);
++    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
++
++    /* left over from an interrupted run */
++    if (!NCryptOpenKey(prov, &key, name, 0, 0)) NCryptDeleteKey(key, 0);
++
++    key = 0;
++    ret = NCryptCreatePersistedKey(prov, &key, BCRYPT_ECDSA_P256_ALGORITHM, name, 0, 0);
++    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
++    ret = NCryptFinalizeKey(key, 0);
++    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
++    NCryptFreeObject(key);
++
++    key = 0;
++    ret = NCryptCreatePersistedKey(prov, &key, BCRYPT_ECDSA_P256_ALGORITHM, name, 0, 0);
++    ok(ret == NTE_EXISTS, "got %#lx\n", ret);
++
++    key = 0;
++    ret = NCryptOpenKey(prov, &key, name, 0, 0);
++    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
++    memset(hash, 1, sizeof(hash));
++    size = 0;
++    ret = NCryptSignHash(key, NULL, hash, sizeof(hash), sig, sizeof(sig), &size, 0);
++    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
++    ret = NCryptVerifySignature(key, NULL, hash, sizeof(hash), sig, size, 0);
++    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
++
++    ret = NCryptDeleteKey(key, 0);
++    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
++    key2 = 0;
++    ret = NCryptOpenKey(prov, &key2, name, 0, 0);
++    ok(ret == NTE_BAD_KEYSET, "got %#lx\n", ret);
++
+     NCryptFreeObject(prov);
+ }
+ 
+@@ -927,4 +972,5 @@
+     test_NCryptDecrypt();
+     test_NCryptExportKey();
+     test_NCryptImportKey();
++    test_persisted_named_key();
+ }

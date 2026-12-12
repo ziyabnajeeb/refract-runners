@@ -1,0 +1,102 @@
+Subject: dbghelp/dwarf: backport upstream's DWARF arithmetic fixes, including division by zero (Refract)
+
+Upstream Wine commits by Eric Pouech (CodeWeavers), July 2026, applied unchanged and in order:
+  7f5fafeb5b dbghelp/dwarf: Implement DW_OP_shra by shifting signed quantities.
+  3e3af58825 dbghelp/dwarf: Follow Dwarf specs for (un)signed arithmetic operations.
+  2852611022 dbghelp/dwarf: Report errors when attempting to divide by zero.
+The last one is the fix we need; it applies only on top of the first two.
+
+Without it, dbghelp divides by zero (EXCEPTION_INT_DIVIDE_BY_ZERO in compute_location) while
+reading the DWARF debug info of some loaded module, so a program's crash reporter dies while
+writing a minidump: Steam's assert dumps and Millennium's crash.dmp were all 0 bytes, and
+winedbg crashed reporting it. Now that expression is reported as an error and the one variable's
+location is dropped (or 0 when unwinding), and the dump is written. Applies to every program on
+this runner that writes minidumps or walks stacks with dbghelp. Drop when the runner's Wine
+contains these commits.
+---
+--- a/dlls/dbghelp/dwarf.c	2026-12-09 23:31:01
++++ b/dlls/dbghelp/dwarf.c	2026-12-09 23:31:01
+@@ -1020,7 +1020,7 @@
+         case DW_OP_swap:        tmp = stack[stk]; stack[stk] = stack[stk-1]; stack[stk-1] = tmp; break;
+         case DW_OP_rot:         tmp = stack[stk]; stack[stk] = stack[stk-1]; stack[stk-1] = stack[stk-2]; stack[stk-2] = tmp; break;
+         case DW_OP_abs:         stack[stk] = sizeof(stack[stk]) == 8 ? llabs((INT64)stack[stk]) : abs((INT32)stack[stk]); break;
+-        case DW_OP_neg:         stack[stk] = -stack[stk]; break;
++        case DW_OP_neg:         stack[stk] = -(LONG_PTR)stack[stk]; break;
+         case DW_OP_not:         stack[stk] = ~stack[stk]; break;
+         case DW_OP_and:         stack[stk-1] &= stack[stk]; stk--; break;
+         case DW_OP_or:          stack[stk-1] |= stack[stk]; stk--; break;
+@@ -1031,13 +1031,29 @@
+         case DW_OP_shl:         stack[stk-1] <<= stack[stk]; stk--; break;
+         case DW_OP_shr:         stack[stk-1] >>= stack[stk]; stk--; break;
+         case DW_OP_plus_uconst: stack[stk] += dwarf2_leb128_as_unsigned(ctx); break;
+-        case DW_OP_shra:        stack[stk-1] = stack[stk-1] / (1 << stack[stk]); stk--; break;
+-        case DW_OP_div:         stack[stk-1] = stack[stk-1] / stack[stk]; stk--; break;
+-        case DW_OP_mod:         stack[stk-1] = stack[stk-1] % stack[stk]; stk--; break;
+-        case DW_OP_ge:          stack[stk-1] = (stack[stk-1] >= stack[stk]); stk--; break;
+-        case DW_OP_gt:          stack[stk-1] = (stack[stk-1] >  stack[stk]); stk--; break;
+-        case DW_OP_le:          stack[stk-1] = (stack[stk-1] <= stack[stk]); stk--; break;
+-        case DW_OP_lt:          stack[stk-1] = (stack[stk-1] <  stack[stk]); stk--; break;
++        case DW_OP_shra:        stack[stk-1] = (LONG_PTR)stack[stk-1] >> stack[stk]; stk--; break;
++        case DW_OP_div:
++            if (!stack[stk])
++            {
++                ERR("Attempting to divide by zero\n");
++                return loc_err_internal;
++            }
++            stack[stk-1] = (LONG_PTR)stack[stk-1] / (LONG_PTR)stack[stk];
++            stk--;
++            break;
++        case DW_OP_mod:
++            if (!stack[stk])
++            {
++                ERR("Attempting to divide(modulo) by zero\n");
++                return loc_err_internal;
++            }
++            stack[stk-1] %= stack[stk];
++            stk--;
++            break;
++        case DW_OP_ge:          stack[stk-1] = ((LONG_PTR)stack[stk-1] >= (LONG_PTR)stack[stk]); stk--; break;
++        case DW_OP_gt:          stack[stk-1] = ((LONG_PTR)stack[stk-1] >  (LONG_PTR)stack[stk]); stk--; break;
++        case DW_OP_le:          stack[stk-1] = ((LONG_PTR)stack[stk-1] <= (LONG_PTR)stack[stk]); stk--; break;
++        case DW_OP_lt:          stack[stk-1] = ((LONG_PTR)stack[stk-1] <  (LONG_PTR)stack[stk]); stk--; break;
+         case DW_OP_eq:          stack[stk-1] = (stack[stk-1] == stack[stk]); stk--; break;
+         case DW_OP_ne:          stack[stk-1] = (stack[stk-1] != stack[stk]); stk--; break;
+         case DW_OP_skip:        tmp = dwarf2_parse_u2(ctx); ctx->data += tmp; break;
+@@ -3777,7 +3793,7 @@
+         case DW_OP_swap:        tmp = stack[sp]; stack[sp] = stack[sp-1]; stack[sp-1] = tmp; break;
+         case DW_OP_rot:         tmp = stack[sp]; stack[sp] = stack[sp-1]; stack[sp-1] = stack[sp-2]; stack[sp-2] = tmp; break;
+         case DW_OP_abs:         stack[sp] = sizeof(stack[sp]) == 8 ? llabs((INT64)stack[sp]) : abs((INT32)stack[sp]); break;
+-        case DW_OP_neg:         stack[sp] = -stack[sp]; break;
++        case DW_OP_neg:         stack[sp] = -(LONG_PTR)stack[sp]; break;
+         case DW_OP_not:         stack[sp] = ~stack[sp]; break;
+         case DW_OP_and:         stack[sp-1] &= stack[sp]; sp--; break;
+         case DW_OP_or:          stack[sp-1] |= stack[sp]; sp--; break;
+@@ -3788,9 +3804,25 @@
+         case DW_OP_shl:         stack[sp-1] <<= stack[sp]; sp--; break;
+         case DW_OP_shr:         stack[sp-1] >>= stack[sp]; sp--; break;
+         case DW_OP_plus_uconst: stack[sp] += dwarf2_leb128_as_unsigned(&ctx); break;
+-        case DW_OP_shra:        stack[sp-1] = (LONG_PTR)stack[sp-1] / (1 << stack[sp]); sp--; break;
+-        case DW_OP_div:         stack[sp-1] = (LONG_PTR)stack[sp-1] / (LONG_PTR)stack[sp]; sp--; break;
+-        case DW_OP_mod:         stack[sp-1] = (LONG_PTR)stack[sp-1] % (LONG_PTR)stack[sp]; sp--; break;
++        case DW_OP_shra:        stack[sp-1] = (LONG_PTR)stack[sp-1] >> stack[sp]; sp--; break;
++        case DW_OP_div:
++            if (!stack[sp])
++            {
++                ERR("Attempting to divide by zero\n");
++                stack[sp-1] = 0;
++            }
++            else stack[sp-1] = (LONG_PTR)stack[sp-1] / (LONG_PTR)stack[sp];
++            sp--;
++            break;
++        case DW_OP_mod:
++            if (!stack[sp])
++            {
++                ERR("Attempting to divide(modulo) by zero\n");
++                stack[sp-1] = 0;
++            }
++            else stack[sp-1] %= stack[sp];
++            sp--;
++            break;
+         case DW_OP_ge:          stack[sp-1] = ((LONG_PTR)stack[sp-1] >= (LONG_PTR)stack[sp]); sp--; break;
+         case DW_OP_gt:          stack[sp-1] = ((LONG_PTR)stack[sp-1] >  (LONG_PTR)stack[sp]); sp--; break;
+         case DW_OP_le:          stack[sp-1] = ((LONG_PTR)stack[sp-1] <= (LONG_PTR)stack[sp]); sp--; break;

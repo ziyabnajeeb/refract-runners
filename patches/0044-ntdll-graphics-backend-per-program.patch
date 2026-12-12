@@ -14,7 +14,9 @@ table: nothing changes.
 With the table set, each graphics DLL a process loads as a built-in (d3d9,
 d3d10core, d3d11, d3d12, d3d12core, dxgi) is reported on stderr as
 "refract-graphics:<tab>exe<tab>dll<tab>path", so Refract records which
-backend served each program. design/launchers-and-per-app-graphics.md §4, §9.5.
+backend served each program. Windows' video system (mfplat, mfreadwrite,
+winegstreamer) is reported the same way: a program that plays video through
+it is kept off backends its frames don't reach (data/graphics/rules.toml). design/launchers-and-per-app-graphics.md §4, §9.5.
 
 --- a/dlls/ntdll/unix/loader.c	2026-11-27 23:37:45
 +++ b/dlls/ntdll/unix/loader.c	2026-11-27 23:37:45
@@ -34,7 +36,7 @@ backend served each program. design/launchers-and-per-app-graphics.md §4, §9.5
 + * passed its table; plain Wine prints nothing. */
 +static void refract_graphics_report( const char *path )
 +{
-+    static const char * const names[] = { "d3d9", "d3d10core", "d3d11", "d3d12", "d3d12core", "dxgi" };
++    static const char * const names[] = { "d3d9", "d3d10core", "d3d11", "d3d12", "d3d12core", "dxgi", "mfplat", "mfreadwrite", "winegstreamer" };
 +    const char *base = strrchr( path, '/' );
 +    unsigned int i;
 +    size_t len;

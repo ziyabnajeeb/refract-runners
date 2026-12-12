@@ -1,0 +1,25 @@
+Subject: winemac.drv: an OpenGL 3.2-4.1 core request gets forward compatibility (Refract)
+
+macOS offers OpenGL 2.1 (legacy) or 3.2-4.1 core, and every 3.2+ context it makes is a forward-compatible
+core one. winemac refused a core request that didn't set WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB ("OS X
+only supports forward-compatible 3.2+ contexts"), so a program asking for 3.2/3.3/4.x core without it
+(Unigine Heaven's OpenGL mode) got no context. It now gets the flag and the context. The compatibility
+profile still fails, so programs that want it can fall back. CrossOver's CX_FWD_COMPAT_GL_CTX switch just
+above is left as shipped; for core requests it no longer changes anything. A program that used the error
+to fall back from 3.2+ core now takes the core path, which on macOS is the same context. Applies to every
+program on the runner that asks for 3.2+ core.
+---
+--- a/dlls/winemac.drv/opengl.c
++++ b/dlls/winemac.drv/opengl.c
+@@ -2171,6 +2171,11 @@
+                 flags |= WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB;
+         }
+ 
++        /* Refract: every macOS 3.2+ context is a forward-compatible core one, so a core request
++         * without the flag (Unigine Heaven's OpenGL mode) gets it; the compatibility profile
++         * still fails. */
++        if (profile == WGL_CONTEXT_CORE_PROFILE_BIT_ARB) flags |= WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB;
++
+         if (!(flags & WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB))
+         {
+             WARN("OS X only supports forward-compatible 3.2+ contexts\n");

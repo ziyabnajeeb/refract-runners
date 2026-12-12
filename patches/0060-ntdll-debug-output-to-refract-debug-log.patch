@@ -1,0 +1,69 @@
+Subject: ntdll: debug output to the file REFRACT_DEBUG_LOG names (Refract)
+
+Refract-only. Wine writes its debug output to stderr and turns it off entirely when stderr is
+/dev/null, which is how launchers start their games (Netmarble's Electron spawn with stdio
+ignored), so a game started by a launcher left no trace. When REFRACT_DEBUG_LOG is set, every
+process appends its debug output to that file instead, and the /dev/null check is skipped. The
+variable is inherited, so a launcher's children write there too. Used by Refract's sign-in tracer
+(and diagnostic logging); unset, nothing changes.
+---
+--- a/dlls/ntdll/unix/debug.c
++++ b/dlls/ntdll/unix/debug.c
+@@ -197,17 +197,29 @@
+     exit(1);
+ }
+ 
++/* Refract: REFRACT_DEBUG_LOG names a file every process appends its debug output to, instead of
++ * stderr, so a program started with its output discarded (a launcher's child, whose stderr is
++ * /dev/null) still leaves its trace; the variable is inherited. */
++static int debug_fd = 2;
++
+ /* initialize all options at startup */
+ static void init_options(void)
+ {
+     char *wine_debug = getenv("WINEDEBUG");
++    const char *debug_log = getenv("REFRACT_DEBUG_LOG");
+     const char *app_name, *p;
+     struct stat st1, st2;
+ 
+     nb_debug_options = 0;
++
++    if (debug_log && *debug_log)
++    {
++        int fd = open( debug_log, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644 );
++        if (fd != -1) debug_fd = fd;
++    }
+ 
+     /* check for stderr pointing to /dev/null */
+-    if (!fstat( 2, &st1 ) && S_ISCHR(st1.st_mode) &&
++    if (debug_fd == 2 && !fstat( 2, &st1 ) && S_ISCHR(st1.st_mode) &&
+         !stat( "/dev/null", &st2 ) && S_ISCHR(st2.st_mode) &&
+         st1.st_rdev == st2.st_rdev)
+     {
+@@ -279,7 +291,7 @@
+ {
+     struct wine_dbg_write_params *params = args;
+ 
+-    return write( 2, params->str, params->len );
++    return write( debug_fd, params->str, params->len );
+ }
+ 
+ #ifdef _WIN64
+@@ -294,7 +306,7 @@
+         unsigned int len;
+     } const *params32 = args;
+ 
+-    return write( 2, ULongToPtr(params32->str), params32->len );
++    return write( debug_fd, ULongToPtr(params32->str), params32->len );
+ }
+ #endif
+ 
+@@ -310,7 +322,7 @@
+     if (end)
+     {
+         ret += append_output( info, str, end + 1 - str );
+-        write( 2, info->output, info->out_pos );
++        write( debug_fd, info->output, info->out_pos );
+         info->out_pos = 0;
+         str = end + 1;
+     }
